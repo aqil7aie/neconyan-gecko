@@ -37,6 +37,7 @@ import java.util.Set;
 public class PollService extends Service {
     static final String PREFS = "neconyan_gecko";
     static final String KEY_ENABLED = "notifications_enabled";
+    static final String ACTION_STOP = "iq.aqeel.neconyangecko.STOP_POLL";
     private static final String BASE = "http://127.0.0.1:4433";
     // Loopback poll with knownVersion: an unchanged check is one
     // tiny local request, so 4s while the screen is on costs
@@ -70,17 +71,40 @@ public class PollService extends Service {
         else ctx.startService(intent);
     }
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        Notify.ensureChannels(this);
-        Notification n = new Notification.Builder(this, Notify.CHANNEL_SERVICE)
+
+    private Notification serviceNotification(String text) {
+        android.app.PendingIntent stop = android.app.PendingIntent.getService(this, 9,
+                new Intent(this, PollService.class).setAction(ACTION_STOP),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                        | android.app.PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, Notify.CHANNEL_SERVICE)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.ic_notification_large))
+                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(
+                        getResources(), R.drawable.ic_notification_large))
                 .setContentTitle("Neconyan")
-                .setContentText("الإشعارات شغالة")
+                .setContentText(text)
                 .setContentIntent(Notify.openApp(this))
                 .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "إطفاء الإشعارات", stop).build())
                 .build();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            // Stop from the notification action: persist disabled so
+            // boot/app-start do not revive it; re-enable inside
+            // Neconyan (toggle push notifications off/on there).
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_ENABLED, false).apply();
+            running = false;
+            if (worker != null) worker.interrupt();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        Notify.ensureChannels(this);
+        Notification n = serviceNotification("الإشعارات شغالة");
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } else {
@@ -113,14 +137,7 @@ public class PollService extends Service {
     private void updateStatus(String text) {
         if (text.equals(lastStatus)) return;
         lastStatus = text;
-        Notification n = new Notification.Builder(this, Notify.CHANNEL_SERVICE)
-                .setSmallIcon(R.drawable.ic_notification)
-                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.ic_notification_large))
-                .setContentTitle("Neconyan")
-                .setContentText(text)
-                .setContentIntent(Notify.openApp(this))
-                .setOngoing(true)
-                .build();
+        Notification n = serviceNotification(text);
         android.app.NotificationManager nm =
                 getSystemService(android.app.NotificationManager.class);
         if (nm != null) nm.notify(1, n);
