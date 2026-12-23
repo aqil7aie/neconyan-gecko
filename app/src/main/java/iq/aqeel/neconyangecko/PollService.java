@@ -38,7 +38,11 @@ public class PollService extends Service {
     static final String PREFS = "neconyan_gecko";
     static final String KEY_ENABLED = "notifications_enabled";
     private static final String BASE = "http://127.0.0.1:4433";
-    private static final long INTERVAL_MS = 10_000;
+    // Loopback poll with knownVersion: an unchanged check is one
+    // tiny local request, so 4s while the screen is on costs
+    // negligible CPU/battery; 15s with the screen off.
+    private static final long INTERVAL_MS = 4_000;
+    private static final long INTERVAL_SCREEN_OFF_MS = 15_000;
 
     private Thread worker;
     private volatile boolean running;
@@ -70,7 +74,8 @@ public class PollService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         Notify.ensureChannels(this);
         Notification n = new Notification.Builder(this, Notify.CHANNEL_SERVICE)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.ic_notification_large))
                 .setContentTitle("Neconyan")
                 .setContentText("الإشعارات شغالة")
                 .setContentIntent(Notify.openApp(this))
@@ -109,7 +114,8 @@ public class PollService extends Service {
         if (text.equals(lastStatus)) return;
         lastStatus = text;
         Notification n = new Notification.Builder(this, Notify.CHANNEL_SERVICE)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.ic_notification_large))
                 .setContentTitle("Neconyan")
                 .setContentText(text)
                 .setContentIntent(Notify.openApp(this))
@@ -134,7 +140,9 @@ public class PollService extends Service {
                         + e.getClass().getSimpleName());
             }
             try {
-                Thread.sleep(INTERVAL_MS);
+                android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+                Thread.sleep(pm != null && !pm.isInteractive()
+                        ? INTERVAL_SCREEN_OFF_MS : INTERVAL_MS);
             } catch (InterruptedException e) {
                 return;
             }
