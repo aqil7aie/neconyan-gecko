@@ -99,8 +99,22 @@ public class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#161716"));
         geckoView = new GeckoView(this);
+        // GeckoView's own view/surface backgrounds are WHITE (source-verified);
+        // any region exposed during a resize would flash white over the dark
+        // page — the white strip seen when the keyboard rose. Paint it dark.
+        geckoView.setBackgroundColor(0xFF191A19);
         root.addView(geckoView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Keyboard/dialogs kick the window out of immersive (documented in the
+        // GeckoView example's WindowUtils). Re-hide via GeckoView's official
+        // listener — a competing listener on the root view would be overwritten
+        // by GeckoView's own (Bugzilla 1831649). Insets are not consumed.
+        geckoView.addWindowInsetsListener("immersive-rehide", (view, insets) -> {
+            if (insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.statusBars())) {
+                hideSystemBars();
+            }
+            return insets;
+        });
         buildErrorView();
         buildZoomBar();
         setContentView(root);
