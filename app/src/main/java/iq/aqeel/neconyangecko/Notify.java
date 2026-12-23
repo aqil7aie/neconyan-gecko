@@ -10,7 +10,10 @@ import android.graphics.BitmapFactory;
 
 final class Notify {
     static final String CHANNEL_MESSAGES = "messages";
-    static final String CHANNEL_SERVICE = "service";
+    // New channel id for v0.2.5: channel behaviour is locked after
+    // creation, so badge/sound/vibration/lockscreen changes need a
+    // fresh channel. The old "service" channel is deleted below.
+    static final String CHANNEL_SERVICE = "service_quiet";
 
     static void ensureChannels(Context ctx) {
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);
@@ -19,10 +22,20 @@ final class Notify {
                 CHANNEL_MESSAGES, "رسائل نيكونيان", NotificationManager.IMPORTANCE_HIGH);
         messages.setDescription("رسائل الشخصيات الجديدة");
         nm.createNotificationChannel(messages);
+        // Least intrusive foreground-service channel Android allows:
+        // IMPORTANCE_MIN keeps it below the fold in the shade with no
+        // status-bar icon. It cannot be hidden entirely while the
+        // service is foreground; Android requires that notification.
         NotificationChannel service = new NotificationChannel(
                 CHANNEL_SERVICE, "خدمة الإشعارات", NotificationManager.IMPORTANCE_MIN);
         service.setDescription("فحص رسائل نيكونيان المحلي");
+        service.setShowBadge(false);
+        service.setSound(null, null);
+        service.enableVibration(false);
+        service.enableLights(false);
+        service.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
         nm.createNotificationChannel(service);
+        nm.deleteNotificationChannel("service");
     }
 
     static PendingIntent openApp(Context ctx) {
