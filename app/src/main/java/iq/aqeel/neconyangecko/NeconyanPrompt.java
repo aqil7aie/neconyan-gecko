@@ -273,6 +273,15 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
       final BasePrompt prompt,
       final GeckoResult<PromptResponse> response) {
     final AlertDialog dialog = builder.create();
+    // Opaque panel: the provider list showed the page bleeding
+    // through the dialog in v0.1.0.
+    if (dialog.getWindow() != null) {
+      android.graphics.drawable.GradientDrawable panel =
+          new android.graphics.drawable.GradientDrawable();
+      panel.setColor(android.graphics.Color.parseColor("#1E1F1E"));
+      panel.setCornerRadius(36);
+      dialog.getWindow().setBackgroundDrawable(panel);
+    }
     dialog.setOnDismissListener(
         new DialogInterface.OnDismissListener() {
           @Override
@@ -435,6 +444,8 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
     addStandardLayout(builder, title, message);
 
     final ListView list = new ListView(builder.getContext());
+    list.setBackgroundColor(android.graphics.Color.parseColor("#1E1F1E"));
+    list.setDividerHeight(1);
     if (type == ChoicePrompt.Type.MULTIPLE) {
       list.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
     }
@@ -523,6 +534,8 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
 
             final ModifiableChoice item = getItem(position);
             final TextView text = (TextView) view;
+            text.setTextColor(android.graphics.Color.parseColor("#F2EFE9"));
+            text.setBackgroundColor(android.graphics.Color.parseColor("#1E1F1E"));
             text.setEnabled(!item.choice.disabled);
             text.setText(item.modifiableLabel);
             if (view instanceof CheckedTextView) {
@@ -703,6 +716,8 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
         0xff000000 /* black */);
 
     final ListView list = new ListView(builder.getContext());
+    list.setBackgroundColor(android.graphics.Color.parseColor("#1E1F1E"));
+    list.setDividerHeight(1);
     list.setAdapter(adapter);
     builder.setView(list);
 
@@ -1074,6 +1089,15 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
             });
 
     final AlertDialog dialog = builder.create();
+    // Opaque panel: the provider list showed the page bleeding
+    // through the dialog in v0.1.0.
+    if (dialog.getWindow() != null) {
+      android.graphics.drawable.GradientDrawable panel =
+          new android.graphics.drawable.GradientDrawable();
+      panel.setColor(android.graphics.Color.parseColor("#1E1F1E"));
+      panel.setCornerRadius(36);
+      dialog.getWindow().setBackgroundDrawable(panel);
+    }
     dialog.show();
     return res;
   }
@@ -1105,6 +1129,15 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
             });
 
     final AlertDialog dialog = builder.create();
+    // Opaque panel: the provider list showed the page bleeding
+    // through the dialog in v0.1.0.
+    if (dialog.getWindow() != null) {
+      android.graphics.drawable.GradientDrawable panel =
+          new android.graphics.drawable.GradientDrawable();
+      panel.setColor(android.graphics.Color.parseColor("#1E1F1E"));
+      panel.setCornerRadius(36);
+      dialog.getWindow().setBackgroundDrawable(panel);
+    }
     dialog.show();
   }
 
@@ -1189,6 +1222,15 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
             });
 
     final AlertDialog dialog = builder.create();
+    // Opaque panel: the provider list showed the page bleeding
+    // through the dialog in v0.1.0.
+    if (dialog.getWindow() != null) {
+      android.graphics.drawable.GradientDrawable panel =
+          new android.graphics.drawable.GradientDrawable();
+      panel.setColor(android.graphics.Color.parseColor("#1E1F1E"));
+      panel.setCornerRadius(36);
+      dialog.getWindow().setBackgroundDrawable(panel);
+    }
     dialog.setOnDismissListener(
         new DialogInterface.OnDismissListener() {
           @Override

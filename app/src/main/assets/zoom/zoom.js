@@ -40,11 +40,14 @@
             if (!p) return;
             var key = p.split("=")[0].trim().toLowerCase();
             if (key === "width" || key === "initial-scale") return;
-            if (key === "viewport-fit" || key === "interactive-widget") return;
+            if (key === "viewport-fit") return;
             kept.push(p);
         });
         kept.push("viewport-fit=cover");
-        kept.push("interactive-widget=resizes-content");
+        // Keep the page's own interactive-widget value: Neconyan
+        // ships resizes-visual and handles the keyboard itself;
+        // forcing resizes-content made layout and visual viewport
+        // shrink together and the whole screen shook.
         meta.setAttribute("content",
             "width=" + layoutW + ", initial-scale=" + scale.toFixed(4) +
             (kept.length ? ", " + kept.join(", ") : ""));

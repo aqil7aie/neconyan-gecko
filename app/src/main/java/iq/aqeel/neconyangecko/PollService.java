@@ -38,12 +38,13 @@ public class PollService extends Service {
     static final String PREFS = "neconyan_gecko";
     static final String KEY_ENABLED = "notifications_enabled";
     private static final String BASE = "http://127.0.0.1:4433";
-    private static final long INTERVAL_MS = 45_000;
+    private static final long INTERVAL_MS = 10_000;
 
     private Thread worker;
     private volatile boolean running;
     private final Set<String> seenIds = new HashSet<>();
     private boolean baselineDone;
+    private String lastStatus = "الإشعارات شغالة";
     private long knownVersion = -1;
     private String cookie;
     private String csrf;
@@ -80,6 +81,9 @@ public class PollService extends Service {
         } else {
             startForeground(1, n);
         }
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        seenIds.addAll(prefs.getStringSet("seen_message_ids", new HashSet<>()));
+        baselineDone = prefs.getBoolean("poll_baseline_done", false);
         if (worker == null || !worker.isAlive()) {
             running = true;
             worker = new Thread(this::loop, "neconyan-poll");
@@ -101,14 +105,33 @@ public class PollService extends Service {
         return null;
     }
 
+    private void updateStatus(String text) {
+        if (text.equals(lastStatus)) return;
+        lastStatus = text;
+        Notification n = new Notification.Builder(this, Notify.CHANNEL_SERVICE)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("Neconyan")
+                .setContentText(text)
+                .setContentIntent(Notify.openApp(this))
+                .setOngoing(true)
+                .build();
+        android.app.NotificationManager nm =
+                getSystemService(android.app.NotificationManager.class);
+        if (nm != null) nm.notify(1, n);
+    }
+
     private void loop() {
         while (running) {
             try {
                 pollOnce();
-            } catch (Exception ignored) {
-                // Server off or auth required: stay quiet, retry.
+            } catch (Exception e) {
+                // Server off or auth required: stay quiet, retry,
+                // but show the state in the service notification so
+                // a silent failure is visible instead of hidden.
                 cookie = null;
                 csrf = null;
+                updateStatus("الإشعارات شغالة · الفحص يفشل: "
+                        + e.getClass().getSimpleName());
             }
             try {
                 Thread.sleep(INTERVAL_MS);
@@ -123,8 +146,18 @@ public class PollService extends Service {
         HttpURLConnection conn = (HttpURLConnection) new URL(BASE + "/csrf-token").openConnection();
         conn.setConnectTimeout(5000);
         conn.setReadTimeout(5000);
-        String setCookie = conn.getHeaderField("Set-Cookie");
-        if (setCookie != null) cookie = setCookie.split(";", 2)[0];
+        // cookie-session sets TWO cookies (session + session.sig);
+        // sending only the first makes every POST fail CSRF (403),
+        // which is why no notification ever arrived in v0.1.0.
+        java.util.List<String> setCookies = conn.getHeaderFields().get("Set-Cookie");
+        if (setCookies != null && !setCookies.isEmpty()) {
+            StringBuilder joined = new StringBuilder();
+            for (String c : setCookies) {
+                if (joined.length() > 0) joined.append("; ");
+                joined.append(c.split(";", 2)[0]);
+            }
+            cookie = joined.toString();
+        }
         String body = readAll(conn);
         csrf = new JSONObject(body).optString("token", null);
         if (csrf == null) csrf = new JSONObject(body).optString("csrfToken", "");
@@ -147,6 +180,8 @@ public class PollService extends Service {
             out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
         }
         if (conn.getResponseCode() != 200) {
+            updateStatus("الإشعارات شغالة · الفحص رجع "
+                    + conn.getResponseCode());
             cookie = null;
             csrf = null;
             return;
@@ -158,6 +193,17 @@ public class PollService extends Service {
         if (store == null) return;
         scan(store);
         baselineDone = true;
+        Set<String> trimmed = seenIds.size() > 4000
+                ? new HashSet<>(new java.util.ArrayList<>(seenIds)
+                        .subList(seenIds.size() - 4000, seenIds.size()))
+                : new HashSet<>(seenIds);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putStringSet("seen_message_ids", trimmed)
+                .putBoolean("poll_baseline_done", true)
+                .apply();
+        updateStatus("الإشعارات شغالة · آخر فحص ناجح "
+                + new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date()));
     }
 
     /** Recursively find branch objects (messages + unread). */

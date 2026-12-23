@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -157,6 +158,7 @@ public class MainActivity extends Activity {
         s.setNavigationDelegate(new NavigationDelegateImpl());
         s.setContentDelegate(new ContentDelegateImpl());
         s.open(runtime);
+        registerZoomDelegate(s);
         return s;
     }
 
@@ -166,40 +168,32 @@ public class MainActivity extends Activity {
         Window window = getWindow();
         window.setDecorFitsSystemWindows(false);
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Edge-to-edge into the display cutout: without this the
+        // window is letterboxed below the punch-hole camera and a
+        // black band stays at the top even in immersive mode.
+        WindowManager.LayoutParams attrs = window.getAttributes();
+        if (Build.VERSION.SDK_INT >= 30) {
+            attrs.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            attrs.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        window.setAttributes(attrs);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
         hideSystemBars();
 
-        // The content bottom padding follows the IME inset frame by
-        // frame during the keyboard animation, so the page (and the
-        // composer pinned to its bottom) rises smoothly with the
-        // keyboard instead of jumping. adjustResize stays set in the
-        // manifest as the pre-API-30 fallback.
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            int ime = 0;
-            int nav = 0;
-            if (Build.VERSION.SDK_INT >= 30) {
-                ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
-                nav = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
-            } else {
-                nav = insets.getSystemWindowInsetBottom();
-            }
-            view.setPadding(0, 0, 0, Math.max(ime, nav));
-            return insets;
-        });
-        if (Build.VERSION.SDK_INT >= 30) {
-            root.setWindowInsetsAnimationCallback(
-                    new WindowInsetsAnimation.Callback(
-                            WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
-                        @Override
-                        public WindowInsets onProgress(WindowInsets insets,
-                                                       List<WindowInsetsAnimation> running) {
-                            int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
-                            int nav = insets.getInsets(
-                                    WindowInsets.Type.navigationBars()).bottom;
-                            root.setPadding(0, 0, 0, Math.max(ime, nav));
-                            return insets;
-                        }
-                    });
-        }
+        // Keyboard: do NOT pad the content by the IME inset.
+        // adjustResize already resizes the window, GeckoView
+        // shrinks the visual viewport itself, and Neconyan ships
+        // interactive-widget=resizes-visual with its own composer
+        // handling. Padding on top of that shrank the layout a
+        // second time, frame by frame, and the whole screen shook
+        // (Fenix hit the same APZ jiggle updating GeckoView bounds
+        // continuously during the IME animation, bug 1991459; the
+        // fix was single-shot bounds, not continuous padding).
+        root.setPadding(0, 0, 0, 0);
     }
 
     private void hideSystemBars() {
@@ -263,40 +257,133 @@ public class MainActivity extends Activity {
 
     // ---- Zoom bar --------------------------------------------------------
 
+    private FrameLayout zoomWrap;
+    private Button zoomMini;
+    private boolean zoomHidden = false;
+
     private void buildZoomBar() {
+        SharedPreferences prefs = getSharedPreferences(PollService.PREFS, MODE_PRIVATE);
+        zoomHidden = prefs.getBoolean("zoom_hidden", false);
+
         zoomBar = new LinearLayout(this);
         zoomBar.setOrientation(LinearLayout.HORIZONTAL);
         zoomBar.setGravity(Gravity.CENTER_VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.argb(140, 20, 20, 20));
+        bg.setColor(Color.argb(170, 20, 20, 20));
         bg.setCornerRadius(48);
         zoomBar.setBackground(bg);
-        zoomBar.setPadding(12, 4, 12, 4);
+        zoomBar.setPadding(8, 2, 8, 2);
 
+        Button handle = zoomButton("⠿");
+        handle.setTextSize(13);
         Button minus = zoomButton("−");
-        minus.setOnClickListener(v -> setZoom(zoomFactor - 0.1f));
+        minus.setOnClickListener(v -> setZoom(zoomFactor - 0.05f));
         zoomLabel = new TextView(this);
         zoomLabel.setTextColor(Color.WHITE);
         zoomLabel.setTextSize(13);
-        zoomLabel.setPadding(8, 0, 8, 0);
+        zoomLabel.setPadding(6, 0, 6, 0);
         Button plus = zoomButton("+");
-        plus.setOnClickListener(v -> setZoom(zoomFactor + 0.1f));
+        plus.setOnClickListener(v -> setZoom(zoomFactor + 0.05f));
         desktopButton = zoomButton("حاسوب");
         desktopButton.setTextSize(12);
         desktopButton.setOnClickListener(v -> setDesktop(!desktopMode));
+        Button hide = zoomButton("×");
+        hide.setOnClickListener(v -> setZoomHidden(true));
 
+        zoomBar.addView(handle);
         zoomBar.addView(minus);
         zoomBar.addView(zoomLabel);
         zoomBar.addView(plus);
         zoomBar.addView(desktopButton);
+        zoomBar.addView(hide);
         updateZoomLabel();
+
+        // Small round button left behind when the bar is hidden;
+        // tap to bring the bar back, drag to move it.
+        zoomMini = new Button(this);
+        zoomMini.setText("⛶");
+        zoomMini.setTextColor(Color.WHITE);
+        zoomMini.setTextSize(14);
+        GradientDrawable miniBg = new GradientDrawable();
+        miniBg.setShape(GradientDrawable.OVAL);
+        miniBg.setColor(Color.argb(140, 20, 20, 20));
+        zoomMini.setBackground(miniBg);
+        zoomMini.setMinWidth(0);
+        zoomMini.setMinimumWidth(0);
+        zoomMini.setMinHeight(0);
+        zoomMini.setMinimumHeight(0);
+        zoomMini.setPadding(0, 0, 0, 0);
+        zoomMini.setOnClickListener(v -> setZoomHidden(false));
+
+        zoomWrap = new FrameLayout(this);
+        zoomWrap.addView(zoomBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams miniParams = new FrameLayout.LayoutParams(96, 96);
+        zoomWrap.addView(zoomMini, miniParams);
 
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         params.gravity = Gravity.BOTTOM | Gravity.END;
         params.setMargins(0, 0, 24, 96);
-        root.addView(zoomBar, params);
+        root.addView(zoomWrap, params);
+
+        float savedX = prefs.getFloat("zoom_x", Float.NaN);
+        float savedY = prefs.getFloat("zoom_y", Float.NaN);
+        if (!Float.isNaN(savedX) && !Float.isNaN(savedY)) {
+            zoomWrap.setTranslationX(savedX);
+            zoomWrap.setTranslationY(savedY);
+        }
+        makeDraggable(handle);
+        makeDraggable(zoomMini);
+        applyZoomHidden();
         scheduleFade();
+    }
+
+    private void setZoomHidden(boolean hidden) {
+        zoomHidden = hidden;
+        getSharedPreferences(PollService.PREFS, MODE_PRIVATE).edit()
+                .putBoolean("zoom_hidden", hidden).apply();
+        applyZoomHidden();
+        scheduleFade();
+    }
+
+    private void applyZoomHidden() {
+        zoomBar.setVisibility(zoomHidden ? View.GONE : View.VISIBLE);
+        zoomMini.setVisibility(zoomHidden ? View.VISIBLE : View.GONE);
+    }
+
+    /** Drag the whole zoom control; a tap (no move) still clicks. */
+    private void makeDraggable(View view) {
+        final float[] down = new float[4];
+        view.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    down[0] = event.getRawX();
+                    down[1] = event.getRawY();
+                    down[2] = zoomWrap.getTranslationX();
+                    down[3] = zoomWrap.getTranslationY();
+                    return false;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = event.getRawX() - down[0];
+                    float dy = event.getRawY() - down[1];
+                    if (Math.abs(dx) + Math.abs(dy) > 24) {
+                        zoomWrap.setTranslationX(down[2] + dx);
+                        zoomWrap.setTranslationY(down[3] + dy);
+                        return true;
+                    }
+                    return false;
+                }
+                case MotionEvent.ACTION_UP:
+                    getSharedPreferences(PollService.PREFS, MODE_PRIVATE).edit()
+                            .putFloat("zoom_x", zoomWrap.getTranslationX())
+                            .putFloat("zoom_y", zoomWrap.getTranslationY())
+                            .apply();
+                    return Math.abs(event.getRawX() - down[0])
+                            + Math.abs(event.getRawY() - down[1]) > 24;
+                default:
+                    return false;
+            }
+        });
     }
 
     private Button zoomButton(String text) {
@@ -312,8 +399,8 @@ public class MainActivity extends Activity {
 
     private void scheduleFade() {
         if (fadeZoomBar != null) handler.removeCallbacks(fadeZoomBar);
-        zoomBar.animate().alpha(1f).setDuration(150).start();
-        fadeZoomBar = () -> zoomBar.animate().alpha(0.25f).setDuration(600).start();
+        zoomWrap.animate().alpha(1f).setDuration(150).start();
+        fadeZoomBar = () -> zoomWrap.animate().alpha(0.35f).setDuration(600).start();
         handler.postDelayed(fadeZoomBar, 3500);
     }
 
@@ -324,7 +411,7 @@ public class MainActivity extends Activity {
     }
 
     private void setZoom(float factor) {
-        zoomFactor = Math.max(0.5f, Math.min(2.0f, Math.round(factor * 10) / 10f));
+        zoomFactor = Math.max(0.5f, Math.min(2.0f, Math.round(factor * 20) / 20f));
         getSharedPreferences(PollService.PREFS, MODE_PRIVATE).edit()
                 .putFloat("zoom_factor", zoomFactor).apply();
         updateZoomLabel();
@@ -360,26 +447,52 @@ public class MainActivity extends Activity {
         }
     }
 
+    private WebExtension zoomExtension;
+
+    private final WebExtension.MessageDelegate zoomDelegate =
+            new WebExtension.MessageDelegate() {
+                @Override
+                public void onConnect(WebExtension.Port port) {
+                    zoomPorts.add(port);
+                    port.setDelegate(new WebExtension.PortDelegate() {
+                        @Override
+                        public void onDisconnect(WebExtension.Port p) {
+                            zoomPorts.remove(p);
+                        }
+                    });
+                    pushZoomState();
+                }
+            };
+
     private void installZoomExtension(Runnable onReady) {
         runtime.getWebExtensionController()
                 .installBuiltIn("resource://android/assets/zoom/")
                 .accept(extension -> {
-                    if (extension == null) return;
+                    if (extension == null) {
+                        onReady.run();
+                        return;
+                    }
+                    zoomExtension = extension;
+                    // Register BEFORE loading the page: in v0.1.0 the
+                    // page loaded first and the content script's
+                    // connectNative found no delegate, so zoom and
+                    // desktop mode never worked. Content-script
+                    // messages arrive through the session controller,
+                    // background ones through the extension itself;
+                    // register both.
+                    extension.setMessageDelegate(zoomDelegate, "neconyan_zoom");
+                    registerZoomDelegate(session);
                     onReady.run();
-                    extension.setMessageDelegate(new WebExtension.MessageDelegate() {
-                        @Override
-                        public void onConnect(WebExtension.Port port) {
-                            zoomPorts.add(port);
-                            port.setDelegate(new WebExtension.PortDelegate() {
-                                @Override
-                                public void onDisconnect(WebExtension.Port p) {
-                                    zoomPorts.remove(p);
-                                }
-                            });
-                            pushZoomState();
-                        }
-                    }, "neconyan_zoom");
                 }, e -> onReady.run());
+    }
+
+    private void registerZoomDelegate(GeckoSession s) {
+        if (s == null || zoomExtension == null) return;
+        try {
+            s.getWebExtensionController()
+                    .setMessageDelegate(zoomExtension, zoomDelegate, "neconyan_zoom");
+        } catch (Exception ignored) {
+        }
     }
 
     // ---- Delegates -------------------------------------------------------
