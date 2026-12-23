@@ -164,7 +164,7 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
   public GeckoResult<PromptResponse> onCreditCardSave(
       @NonNull GeckoSession session,
       @NonNull AutocompleteRequest<Autocomplete.CreditCardSaveOption> request) {
-    DebugLog.i(LOGTAG, "onCreditCardSave " + request.options[0].value);
+    Log.i(LOGTAG, "onCreditCardSave " + request.options[0].value);
     return null;
   }
 
@@ -173,7 +173,7 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
   public GeckoResult<PromptResponse> onLoginSave(
       @NonNull GeckoSession session,
       @NonNull AutocompleteRequest<Autocomplete.LoginSaveOption> request) {
-    DebugLog.i(LOGTAG, "onLoginSave");
+    Log.i(LOGTAG, "onLoginSave");
     return GeckoResult.fromValue(request.confirm(request.options[0]));
   }
 
