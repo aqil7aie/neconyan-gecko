@@ -125,11 +125,20 @@ public class MainActivity extends Activity {
             }
         });
         runtime.getWebPushController().setDelegate(new PushDelegate());
-        installZoomExtension();
 
         session = createSession();
         geckoView.setSession(session);
-        session.loadUri(HOME_URL);
+        // Load after the zoom extension is in, so its content
+        // script catches the first page; fall back after 3s.
+        final boolean[] loaded = {false};
+        Runnable load = () -> {
+            if (!loaded[0]) {
+                loaded[0] = true;
+                session.loadUri(HOME_URL);
+            }
+        };
+        handler.postDelayed(load, 3000);
+        installZoomExtension(load);
 
         if (PollService.isEnabled(this)) PollService.start(this);
     }
@@ -351,11 +360,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void installZoomExtension() {
+    private void installZoomExtension(Runnable onReady) {
         runtime.getWebExtensionController()
                 .installBuiltIn("resource://android/assets/zoom/")
                 .accept(extension -> {
                     if (extension == null) return;
+                    onReady.run();
                     extension.setMessageDelegate(new WebExtension.MessageDelegate() {
                         @Override
                         public void onConnect(WebExtension.Port port) {
@@ -369,9 +379,7 @@ public class MainActivity extends Activity {
                             pushZoomState();
                         }
                     }, "neconyan_zoom");
-                }, e -> {
-                    // Zoom extension failed: page still loads normally.
-                });
+                }, e -> onReady.run());
     }
 
     // ---- Delegates -------------------------------------------------------
