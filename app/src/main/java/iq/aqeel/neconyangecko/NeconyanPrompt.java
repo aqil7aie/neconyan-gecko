@@ -899,42 +899,49 @@ final class NeconyanPrompt implements GeckoSession.PromptDelegate {
       return onFolderPrompt(session, prompt);
     }
 
-    // Merge all given MIME types into one, using wildcard if needed.
-    String mimeType = null;
-    String mimeSubtype = null;
+    // Gecko passes the page's accept list verbatim: extension
+    // tokens arrive as ".json"/".charx", not MIME types. Feeding
+    // ".json" to the picker as a MIME type greys out every preset
+    // file (the v0.2.5 import bug). Same fix as Lotus Hub v0.5.5/
+    // v0.5.8: real MIME types (containing '/') filter the picker;
+    // any extension token means "*/*" because Android cannot
+    // filter by extension, and the page validates the choice.
+    final ArrayList<String> realTypes = new ArrayList<>();
+    boolean hasExtensionToken = false;
     if (prompt.mimeTypes != null) {
       for (final String rawType : prompt.mimeTypes) {
+        if (rawType == null) continue;
         final String normalizedType = rawType.trim().toLowerCase(Locale.ROOT);
-        final int len = normalizedType.length();
-        int slash = normalizedType.indexOf('/');
-        if (slash < 0) {
-          slash = len;
-        }
-        final String newType = normalizedType.substring(0, slash);
-        final String newSubtype = normalizedType.substring(Math.min(slash + 1, len));
-        if (mimeType == null) {
-          mimeType = newType;
-        } else if (!mimeType.equals(newType)) {
-          mimeType = "*";
-        }
-        if (mimeSubtype == null) {
-          mimeSubtype = newSubtype;
-        } else if (!mimeSubtype.equals(newSubtype)) {
-          mimeSubtype = "*";
+        if (normalizedType.isEmpty()) continue;
+        if (normalizedType.contains("/")) {
+          realTypes.add(normalizedType);
+        } else {
+          hasExtensionToken = true;
         }
       }
     }
 
-    final Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
-    intent.setType(
-        (mimeType != null ? mimeType : "*") + '/' + (mimeSubtype != null ? mimeSubtype : "*"));
+    final Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+    if (!realTypes.isEmpty() && !hasExtensionToken) {
+      if (realTypes.size() > 1) {
+        // Android requires "*/*" as the type when
+        // EXTRA_MIME_TYPES is set.
+        intent.setType("*/*");
+        intent.putExtra(
+            Intent.EXTRA_MIME_TYPES, realTypes.toArray(new String[realTypes.size()]));
+      } else {
+        intent.setType(realTypes.get(0));
+      }
+    } else {
+      intent.setType("*/*");
+    }
     intent.addCategory(Intent.CATEGORY_OPENABLE);
     intent.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
+    intent.addFlags(
+        Intent.FLAG_GRANT_READ_URI_PERMISSION
+            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
     if (prompt.type == FilePrompt.Type.MULTIPLE) {
       intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-    }
-    if (prompt.mimeTypes.length > 0) {
-      intent.putExtra(Intent.EXTRA_MIME_TYPES, prompt.mimeTypes);
     }
 
     GeckoResult<PromptResponse> res = new GeckoResult<PromptResponse>();
