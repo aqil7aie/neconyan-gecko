@@ -31,7 +31,15 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.app.AlertDialog;
+import android.graphics.drawable.ColorDrawable;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.widget.ArrayAdapter;
+import android.widget.EditText;
+import android.widget.ListView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.mozilla.geckoview.AllowOrDeny;
 import org.mozilla.geckoview.GeckoResult;
@@ -58,13 +66,16 @@ import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class MainActivity extends Activity {
     static final String HOME_URL = "http://127.0.0.1:4433/";
     private static final int REQ_NOTIFICATIONS = 41;
     private static final int REQ_MEDIA = 42;
 
+    private static GeckoRuntime sharedRuntime;
     private GeckoRuntime runtime;
     private GeckoView geckoView;
     private GeckoSession session;
@@ -142,12 +153,28 @@ public class MainActivity extends Activity {
         setupImmersiveAndKeyboard();
 
         GeckoRuntimeSettings settings = new GeckoRuntimeSettings.Builder()
+                // Lotus Hub smoothness levers, proven on Aqil's
+                // phone: input auto-zoom and automatic font
+                // adjustment off, so focusing a field never
+                // rescales the page under the keyboard/list.
+                .inputAutoZoomEnabled(false)
+                .automaticFontSizeAdjustment(false)
                 .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
                 .javaScriptEnabled(true)
                 .webFontsEnabled(true)
                 .configFilePath(writeGeckoConfig())
                 .build();
-        runtime = GeckoRuntime.create(this, settings);
+        // One runtime per process, reused across activity
+        // recreations: creating a second runtime/session pair
+        // after Back-exit left the old page alive in the
+        // background (its timers, store sync and generation
+        // lock competing with the new page — send stayed
+        // disabled, images stalled). Sessions are closed in
+        // onDestroy; the runtime itself is process-wide.
+        if (sharedRuntime == null) {
+            sharedRuntime = GeckoRuntime.create(this, settings);
+        }
+        runtime = sharedRuntime;
         runtime.setWebNotificationDelegate(new WebNotificationDelegate() {
             @Override
             public void onShowNotification(WebNotification notification) {
@@ -183,7 +210,13 @@ public class MainActivity extends Activity {
         handler.postDelayed(load, 3000);
         installZoomExtension(load);
 
-        if (PollService.isEnabled(this)) PollService.start(this);
+        // Opening the app clears an explicit off from the
+        // notification; notifications then resume if enabled.
+        prefs.edit().putBoolean(PollService.KEY_APP_OFF, false).apply();
+        if (PollService.isEnabled(this)) {
+            PollService.start(this);
+            requestBatteryExemptionOnce(prefs);
+        }
     }
 
     private GeckoSession createSession() {
@@ -209,7 +242,6 @@ public class MainActivity extends Activity {
     private void setupImmersiveAndKeyboard() {
         Window window = getWindow();
         window.setDecorFitsSystemWindows(false);
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // Edge-to-edge into the display cutout: without this the
         // window is letterboxed below the punch-hole camera and a
         // black band stays at the top even in immersive mode.
@@ -304,8 +336,8 @@ public class MainActivity extends Activity {
                     + "  browser.cache.disk.smart_size.enabled: false\n"
                     + "  browser.cache.disk.capacity: 131072\n"
                     + "  browser.cache.memory.enable: true\n"
-                    + "  browser.cache.memory.capacity: 65536\n"
-                    + "  image.cache.size: 67108864\n";
+                    + "  browser.cache.memory.capacity: 16384\n"
+                    + "  image.cache.size: 33554432\n";
             try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
                 out.write(yaml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
@@ -607,6 +639,7 @@ public class MainActivity extends Activity {
                     // background ones through the extension itself;
                     // register both.
                     extension.setMessageDelegate(zoomDelegate, "neconyan_zoom");
+                    extension.setMessageDelegate(selectDelegate, "neconyan_select");
                     registerZoomDelegate(session);
                     onReady.run();
                 }, e -> onReady.run());
@@ -617,6 +650,8 @@ public class MainActivity extends Activity {
         try {
             s.getWebExtensionController()
                     .setMessageDelegate(zoomExtension, zoomDelegate, "neconyan_zoom");
+            s.getWebExtensionController()
+                    .setMessageDelegate(zoomExtension, selectDelegate, "neconyan_select");
         } catch (Exception ignored) {
         }
     }
@@ -656,7 +691,12 @@ public class MainActivity extends Activity {
 
         @Override
         public void onCrash(GeckoSession s) {
-            runOnUiThread(() -> errorView.setVisibility(View.VISIBLE));
+            // Content-process crash (memory pressure) used to
+            // leave a dead page: images blank, send disabled.
+            // Reload the home page instead of stranding it.
+            runOnUiThread(() -> {
+                if (s == session) session.loadUri(HOME_URL);
+            });
         }
     }
 
@@ -885,6 +925,199 @@ public class MainActivity extends Activity {
             return;
         }
         super.onBackPressed();
+    }
+
+
+    // ---- Select bridge (Lotus Hub solution) ---------------------------
+    private boolean selectDialogOpen = false;
+    private final WebExtension.MessageDelegate selectDelegate =
+            new WebExtension.MessageDelegate() {
+                @Override
+                public void onConnect(WebExtension.Port port) {
+                    port.setDelegate(new WebExtension.PortDelegate() {
+                        @Override
+                        public void onPortMessage(Object message,
+                                                  WebExtension.Port p) {
+                            if (message instanceof JSONObject) {
+                                JSONObject json = (JSONObject) message;
+                                if ("select-open".equals(json.optString("type"))) {
+                                    runOnUiThread(() -> showSelectDialog(json, p));
+                                }
+                            }
+                        }
+                    });
+                }
+            };
+
+    private void showSelectDialog(JSONObject json, WebExtension.Port port) {
+        if (selectDialogOpen) return;
+        int id = json.optInt("id", -1);
+        JSONArray options = json.optJSONArray("options");
+        if (options == null || options.length() == 0) return;
+        boolean multiple = json.optBoolean("multiple", false);
+        List<String> labels = new ArrayList<>();
+        List<Boolean> disabled = new ArrayList<>();
+        Set<Integer> selected = new HashSet<>();
+        for (int i = 0; i < options.length(); i++) {
+            JSONObject o = options.optJSONObject(i);
+            String text = o == null ? "" : o.optString("text");
+            String value = o == null ? "" : o.optString("value");
+            String group = o == null ? "" : o.optString("group");
+            String base = !text.isEmpty() ? text
+                    : (!value.isEmpty() ? value : "خيار " + (i + 1));
+            labels.add(group.isEmpty() || "null".equals(group)
+                    ? base : group + " — " + base);
+            disabled.add(o != null && o.optBoolean("disabled"));
+            if (o != null && o.optBoolean("selected")) selected.add(i);
+        }
+        if (!multiple && selected.isEmpty()) {
+            int idx = json.optInt("selectedIndex", -1);
+            if (idx >= 0 && idx < labels.size()) selected.add(idx);
+        }
+        String title = json.optString("label");
+        if (title.isEmpty()) title = "اختر من القائمة";
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setBackgroundColor(Color.parseColor("#141414"));
+        container.setPadding(32, 16, 32, 16);
+        ListView listView = new ListView(this);
+        listView.setBackgroundColor(Color.parseColor("#141414"));
+        listView.setDivider(new ColorDrawable(Color.parseColor("#2A2A2A")));
+        listView.setDividerHeight(1);
+        listView.setChoiceMode(multiple
+                ? ListView.CHOICE_MODE_MULTIPLE : ListView.CHOICE_MODE_SINGLE);
+        final List<Integer> visible = new ArrayList<>();
+        for (int i = 0; i < labels.size(); i++) visible.add(i);
+        Runnable render = () -> {
+            ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                    android.R.layout.simple_list_item_checked) {
+                @Override public boolean isEnabled(int pos) {
+                    return !disabled.get(visible.get(pos));
+                }
+                @Override public android.view.View getView(int pos,
+                        android.view.View convert, ViewGroup parent) {
+                    TextView view = (TextView) super.getView(pos, convert, parent);
+                    int original = visible.get(pos);
+                    view.setText(labels.get(original));
+                    view.setTextSize(17);
+                    view.setPadding(24, 28, 24, 28);
+                    view.setBackgroundColor(Color.parseColor("#141414"));
+                    view.setTextColor(disabled.get(original)
+                            ? Color.parseColor("#666666")
+                            : selected.contains(original)
+                            ? Color.parseColor("#FFB74D") : Color.WHITE);
+                    return view;
+                }
+            };
+            listView.setAdapter(adapter);
+            for (int pos = 0; pos < visible.size(); pos++) {
+                listView.setItemChecked(pos, selected.contains(visible.get(pos)));
+            }
+        };
+        if (labels.size() > 8) {
+            EditText search = new EditText(this);
+            search.setHint("ابحث…");
+            search.setSingleLine(true);
+            search.setTextColor(Color.WHITE);
+            search.setHintTextColor(Color.parseColor("#888888"));
+            search.setBackgroundColor(Color.parseColor("#1E1E1E"));
+            search.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence t, int a, int b, int c) {}
+                public void onTextChanged(CharSequence t, int a, int b, int c) {
+                    String q = t.toString().trim().toLowerCase();
+                    visible.clear();
+                    for (int i = 0; i < labels.size(); i++) {
+                        if (q.isEmpty() || labels.get(i).toLowerCase().contains(q)) {
+                            visible.add(i);
+                        }
+                    }
+                    render.run();
+                }
+                public void afterTextChanged(Editable e) {}
+            });
+            container.addView(search);
+        }
+        container.addView(listView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 840));
+        render.run();
+        selectDialogOpen = true;
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(container)
+                .setNegativeButton("إلغاء", (d, w) -> selectDialogOpen = false)
+                .setOnCancelListener(d -> selectDialogOpen = false);
+        if (multiple) {
+            builder.setPositiveButton("تم", (d, w) -> {
+                selectDialogOpen = false;
+                try {
+                    JSONObject reply = new JSONObject();
+                    reply.put("type", "select-choice");
+                    reply.put("id", id);
+                    JSONArray indices = new JSONArray();
+                    List<Integer> sorted = new ArrayList<>(selected);
+                    java.util.Collections.sort(sorted);
+                    for (int i : sorted) indices.put(i);
+                    reply.put("indices", indices);
+                    port.postMessage(reply);
+                } catch (Exception ignored) {}
+            });
+        }
+        AlertDialog dialog = builder.create();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.parseColor("#141414")));
+        }
+        listView.setOnItemClickListener((parent, view, pos, rowId) -> {
+            int original = visible.get(pos);
+            if (disabled.get(original)) { render.run(); return; }
+            if (multiple) {
+                if (!selected.remove(original)) selected.add(original);
+                render.run();
+            } else {
+                selectDialogOpen = false;
+                try {
+                    JSONObject reply = new JSONObject();
+                    reply.put("type", "select-choice");
+                    reply.put("id", id);
+                    reply.put("index", original);
+                    port.postMessage(reply);
+                } catch (Exception ignored) {}
+                dialog.dismiss();
+            }
+        });
+        dialog.show();
+    }
+
+    private void requestBatteryExemptionOnce(SharedPreferences prefs) {
+        // OEM battery managers kill even foreground services;
+        // Pocket-style persistence needs the exemption. Asked
+        // once, only while notifications are enabled.
+        if (prefs.getBoolean("battery_exemption_asked", false)) return;
+        android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+        if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+        prefs.edit().putBoolean("battery_exemption_asked", true).apply();
+        try {
+            startActivity(new Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    protected void onDestroy() {
+        // Close page sessions so an exited app leaves no live
+        // page behind competing with the next open. The poll
+        // service is separate and keeps notifications alive.
+        try { geckoView.setSession(null); } catch (Exception ignored) {}
+        for (GeckoSession popup : popupStack) {
+            try { popup.close(); } catch (Exception ignored) {}
+        }
+        popupStack.clear();
+        if (session != null) {
+            try { session.close(); } catch (Exception ignored) {}
+        }
+        super.onDestroy();
     }
 
     @Override

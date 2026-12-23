@@ -38,6 +38,7 @@ public class PollService extends Service {
     static final String PREFS = "neconyan_gecko";
     static final String KEY_ENABLED = "notifications_enabled";
     static final String ACTION_STOP = "iq.aqeel.neconyangecko.STOP_POLL";
+    static final String KEY_APP_OFF = "app_off_until_open";
     private static final String BASE = "http://127.0.0.1:4433";
     // Loopback poll with knownVersion: an unchanged check is one
     // tiny local request, so 4s while the screen is on costs
@@ -85,28 +86,35 @@ public class PollService extends Service {
                 .setContentText(text)
                 .setContentIntent(Notify.openApp(this))
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "إطفاء الإشعارات", stop).build())
+                .addAction(new Notification.Action.Builder(null, "إطفاء التطبيق", stop).build())
                 .build();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            // Stop from the notification action: persist disabled so
-            // boot/app-start do not revive it; re-enable inside
-            // Neconyan (toggle push notifications off/on there).
+            // "إطفاء التطبيق": off means the whole app, not
+            // just notifications. Persist app-off so sticky
+            // restart/boot do not revive it; opening the app
+            // clears it and notifications resume if enabled.
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean(KEY_ENABLED, false).apply();
+                    .putBoolean(KEY_APP_OFF, true).commit();
             running = false;
             if (worker != null) worker.interrupt();
             stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            android.os.Process.killProcess(android.os.Process.myPid());
+            return START_NOT_STICKY;
+        }
+        if (getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_APP_OFF, false)) {
             stopSelf();
             return START_NOT_STICKY;
         }
         Notify.ensureChannels(this);
         Notification n = serviceNotification("الإشعارات شغالة");
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
             startForeground(1, n);
         }
@@ -123,9 +131,37 @@ public class PollService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Exiting/swiping the app must not kill notifications
+        // (Pocket behaviour Aqil asked for): schedule an
+        // immediate restart unless explicitly switched off.
+        if (isEnabled(this) && !getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_APP_OFF, false)) {
+            scheduleRestart(this);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    static void scheduleRestart(Context ctx) {
+        android.app.AlarmManager am =
+                ctx.getSystemService(android.app.AlarmManager.class);
+        if (am == null) return;
+        android.app.PendingIntent pi = android.app.PendingIntent.getService(
+                ctx, 11, new Intent(ctx, PollService.class),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                        | android.app.PendingIntent.FLAG_IMMUTABLE);
+        am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP,
+                System.currentTimeMillis() + 1000, pi);
+    }
+
+    @Override
     public void onDestroy() {
         running = false;
         if (worker != null) worker.interrupt();
+        if (isEnabled(this) && !getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_APP_OFF, false)) {
+            scheduleRestart(this);
+        }
         super.onDestroy();
     }
 
@@ -194,7 +230,8 @@ public class PollService extends Service {
                 BASE + "/api/neconyan-conversation/store/get").openConnection();
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(5000);
-        conn.setReadTimeout(15000);
+        conn.setReadTimeout(8000);
+        conn.setRequestProperty("Connection", "close");
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");
         if (cookie != null) conn.setRequestProperty("Cookie", cookie);
@@ -211,7 +248,9 @@ public class PollService extends Service {
             csrf = null;
             return;
         }
-        JSONObject response = new JSONObject(readAll(conn));
+        JSONObject response;
+        try { response = new JSONObject(readAll(conn)); }
+        finally { conn.disconnect(); }
         if (response.optBoolean("unchanged")) return;
         knownVersion = response.optLong("version", knownVersion);
         JSONObject store = response.optJSONObject("store");
