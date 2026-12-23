@@ -75,20 +75,29 @@ public class PollService extends Service {
 
 
     private Notification serviceNotification(String text) {
-        android.app.PendingIntent stop = android.app.PendingIntent.getService(this, 9,
-                new Intent(this, PollService.class).setAction(ACTION_STOP),
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                        | android.app.PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, Notify.CHANNEL_SERVICE)
+        // Aqil v0.2.4 verdict: keep the service always running, but
+        // make its mandatory foreground notification as invisible as
+        // Android allows. No action button (his freeze button stops
+        // the app), no large cat icon, no timestamp, no badge, secret
+        // on the lock screen. Message notifications keep the cat.
+        Notification.Builder builder = new Notification.Builder(this, Notify.CHANNEL_SERVICE)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(
-                        getResources(), R.drawable.ic_notification_large))
                 .setContentTitle("Neconyan")
                 .setContentText(text + batteryNote())
                 .setContentIntent(Notify.openApp(this))
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "إطفاء التطبيق", stop).build())
-                .build();
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setBadgeIconType(Notification.BADGE_ICON_NONE)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setVisibility(Notification.VISIBILITY_SECRET)
+                .setLocalOnly(true);
+        if (Build.VERSION.SDK_INT >= 28) builder.setSilent(true);
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(
+                    Notification.FOREGROUND_SERVICE_DEFERRED);
+        }
+        return builder.build();
     }
 
     private String batteryNote() {
@@ -100,19 +109,6 @@ public class PollService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            // "إطفاء التطبيق" (Aqil, v0.2.3 verdict): the app
-            // itself goes off, but notifications keep arriving
-            // by force while enabled inside Neconyan. This
-            // service lives in its own :poll process, so ask
-            // the UI process to close and keep polling here.
-            // Nothing is persisted against notifications.
-            Intent close = new Intent(ACTION_CLOSE_APP);
-            close.setPackage(getPackageName());
-            sendBroadcast(close);
-            // Fall through: (re)assert the foreground service
-            // so the notification and polling stay alive.
-        }
         // Clear any legacy app-off flag from v0.2.3.
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .remove(KEY_APP_OFF).apply();
@@ -268,9 +264,7 @@ public class PollService extends Service {
                 .putStringSet("seen_message_ids", trimmed)
                 .putBoolean("poll_baseline_done", true)
                 .apply();
-        updateStatus("الإشعارات شغالة · آخر فحص ناجح "
-                + new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                        .format(new java.util.Date()));
+        updateStatus("الإشعارات شغالة");
     }
 
     /** Recursively find branch objects (messages + unread). */
