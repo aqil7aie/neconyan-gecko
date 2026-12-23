@@ -92,7 +92,7 @@ public class PollService extends Service {
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_SECRET)
                 .setLocalOnly(true);
-        if (Build.VERSION.SDK_INT >= 28) builder.setSilent(true);
+        // Silent comes from the IMPORTANCE_MIN channel (no sound/vibration).
         if (Build.VERSION.SDK_INT >= 31) {
             builder.setForegroundServiceBehavior(
                     Notification.FOREGROUND_SERVICE_DEFERRED);
