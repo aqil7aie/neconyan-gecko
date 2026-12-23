@@ -48,9 +48,14 @@
         // ships resizes-visual and handles the keyboard itself;
         // forcing resizes-content made layout and visual viewport
         // shrink together and the whole screen shook.
-        meta.setAttribute("content",
-            "width=" + layoutW + ", initial-scale=" + scale.toFixed(4) +
-            (kept.length ? ", " + kept.join(", ") : ""));
+        var next = "width=" + layoutW + ", initial-scale=" + scale.toFixed(4) +
+            (kept.length ? ", " + kept.join(", ") : "");
+        // Never rewrite an identical meta: each rewrite kicks a
+        // reflow, and Select2 repositions its dropdown on every
+        // resize — together they shook the provider list.
+        if (meta.getAttribute("content") !== next) {
+            meta.setAttribute("content", next);
+        }
     }
 
     function apply() {
@@ -83,8 +88,12 @@
     function onResize() {
         if (!applied) return;
         var base = baseSize();
-        if (base.w && (Math.abs(base.w - lastBaseW) > 2 ||
-                       Math.abs(base.h - lastBaseH) > 2)) apply();
+        // Width changes only (rotation, desktop toggle). Height
+        // changes are the keyboard and dropdowns: reapplying the
+        // meta for those resized the layout under the open
+        // Select2 provider list and it shook hard, and fought
+        // the keyboard resize. Zoom depends on width alone.
+        if (base.w && Math.abs(base.w - lastBaseW) > 2) apply();
     }
     window.addEventListener("resize", onResize);
     if (window.visualViewport) {
