@@ -83,6 +83,7 @@ public class MainActivity extends Activity {
     private final List<WebExtension.Port> zoomPorts = new ArrayList<>();
 
     private boolean canGoBack = false;
+    private int imeBottomPx = 0;
     private GeckoSession.PermissionDelegate.Callback pendingAndroidCallback;
     private GeckoResult<Integer> pendingContentResult;
     private boolean pendingNotificationPermission = false;
@@ -105,16 +106,36 @@ public class MainActivity extends Activity {
         geckoView.setBackgroundColor(0xFF191A19);
         root.addView(geckoView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        // Keyboard/dialogs kick the window out of immersive (documented in the
-        // GeckoView example's WindowUtils). Re-hide via GeckoView's official
-        // listener — a competing listener on the root view would be overwritten
-        // by GeckoView's own (Bugzilla 1831649). Insets are not consumed.
-        geckoView.addWindowInsetsListener("immersive-rehide", (view, insets) -> {
-            if (insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.statusBars())) {
-                hideSystemBars();
-            }
-            return insets;
-        });
+        // Keyboard (Lotus Hub v0.5.8 mechanism, proven on Aqil's
+        // phone): with decorFitsSystemWindows=false, adjustResize
+        // alone no longer resizes anything, so the composer stayed
+        // behind the keyboard. Shrink the GeckoView by the IME
+        // height via bottom margin — Gecko resizes its viewport
+        // and every focused field rises above the keyboard.
+        // Insets are forwarded UNCONSUMED: GeckoView's own
+        // decor-root listener runs after this dispatch and must
+        // see the real IME height. Only final inset values are
+        // applied (no per-frame animation callback), so bounds
+        // change once per keyboard state, not continuously —
+        // continuous bounds updates are what shook the screen
+        // (Fenix bug 1991459).
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                boolean wasOpen = imeBottomPx > 0;
+                imeBottomPx = imeBottom;
+                if ((imeBottom > 0) != wasOpen) {
+                    hideSystemBars();
+                }
+                ViewGroup.MarginLayoutParams params =
+                        (ViewGroup.MarginLayoutParams) geckoView.getLayoutParams();
+                if (params.bottomMargin != imeBottom) {
+                    params.bottomMargin = imeBottom;
+                    geckoView.setLayoutParams(params);
+                }
+                return insets;
+            });
+        }
         buildErrorView();
         buildZoomBar();
         setContentView(root);
@@ -124,6 +145,7 @@ public class MainActivity extends Activity {
                 .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
                 .javaScriptEnabled(true)
                 .webFontsEnabled(true)
+                .configFilePath(writeGeckoConfig())
                 .build();
         runtime = GeckoRuntime.create(this, settings);
         runtime.setWebNotificationDelegate(new WebNotificationDelegate() {
@@ -142,7 +164,13 @@ public class MainActivity extends Activity {
         runtime.getWebPushController().setDelegate(new PushDelegate());
 
         session = createSession();
+        // GeckoView cover/clear colors default to WHITE; any area
+        // the page has not painted (keyboard resize, load, cutout)
+        // flashed as a white strip. Black only, ever.
+        geckoView.coverUntilFirstPaint(Color.BLACK);
         geckoView.setSession(session);
+        session.getCompositorController().setClearColor(Color.BLACK);
+        trimCacheIfNeeded();
         // Load after the zoom extension is in, so its content
         // script catches the first page; fall back after 3s.
         final boolean[] loaded = {false};
@@ -194,8 +222,6 @@ public class MainActivity extends Activity {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
         window.setAttributes(attrs);
-        window.setStatusBarColor(Color.TRANSPARENT);
-        window.setNavigationBarColor(Color.TRANSPARENT);
         hideSystemBars();
 
         // Keyboard: do NOT pad the content by the IME inset.
@@ -211,16 +237,48 @@ public class MainActivity extends Activity {
     }
 
     private void hideSystemBars() {
+        Window window = getWindow();
+        // Bars are BLACK, never transparent: hidden immersive they
+        // take no space; resurrected by keyboard/swipe they show
+        // black with light icons, never a white strip.
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+        window.setStatusBarColor(Color.BLACK);
+        window.setNavigationBarColor(Color.BLACK);
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
         if (Build.VERSION.SDK_INT >= 30) {
-            WindowInsetsController controller = getWindow().getInsetsController();
+            WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
+                controller.setSystemBarsAppearance(0,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                if (imeBottomPx > 0) {
+                    // Keyboard open: the status bar STAYS visible
+                    // (black). The white strip is painted by the
+                    // IME window itself — while open it spans the
+                    // full screen above the app, and with the
+                    // status bar hidden immersive, the keyboard's
+                    // own light status-bar background shows across
+                    // the top. The real status bar is the one
+                    // layer above the IME window, so showing it
+                    // black covers the strip. Navigation stays
+                    // hidden; the insets listener hides the status
+                    // bar again when the keyboard closes.
+                    controller.show(WindowInsets.Type.statusBars());
+                    controller.hide(WindowInsets.Type.navigationBars());
+                } else {
+                    controller.hide(WindowInsets.Type.statusBars()
+                            | WindowInsets.Type.navigationBars());
+                }
                 controller.setSystemBarsBehavior(
                         WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                controller.hide(WindowInsets.Type.statusBars()
-                        | WindowInsets.Type.navigationBars());
             }
         } else {
-            getWindow().getDecorView().setSystemUiVisibility(
+            window.getDecorView().setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                             | View.SYSTEM_UI_FLAG_FULLSCREEN
                             | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -228,6 +286,58 @@ public class MainActivity extends Activity {
                             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
         }
+    }
+
+    // ---- Smart cache -----------------------------------------------------
+    // Disk cache ON with a hard 128MB cap (Gecko's smart sizing
+    // otherwise grows toward gigabytes), memory cache for icons,
+    // and a weekly size check that clears ONLY caches (never
+    // cookies/storage/permissions) if the profile cache passes
+    // 160MB. Static Neconyan assets are immutable-stamped or
+    // hour-cached by its server, so they are served from cache
+    // instead of reloading on every return to the page.
+    private String writeGeckoConfig() {
+        try {
+            java.io.File file = new java.io.File(getFilesDir(), "geckoview-config.yaml");
+            String yaml = "prefs:\n"
+                    + "  browser.cache.disk.enable: true\n"
+                    + "  browser.cache.disk.smart_size.enabled: false\n"
+                    + "  browser.cache.disk.capacity: 131072\n"
+                    + "  browser.cache.memory.enable: true\n"
+                    + "  browser.cache.memory.capacity: 65536\n"
+                    + "  image.cache.size: 67108864\n";
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+                out.write(yaml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return file.getAbsolutePath();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void trimCacheIfNeeded() {
+        SharedPreferences prefs = getSharedPreferences(PollService.PREFS, MODE_PRIVATE);
+        long last = prefs.getLong("cache_trim_at", 0);
+        if (System.currentTimeMillis() - last < 7L * 24 * 3600 * 1000) return;
+        prefs.edit().putLong("cache_trim_at", System.currentTimeMillis()).apply();
+        new Thread(() -> {
+            long size = dirSize(new java.io.File(getFilesDir(), "mozilla"));
+            if (size > 160L * 1024 * 1024) {
+                runOnUiThread(() -> runtime.getStorageController().clearData(
+                        org.mozilla.geckoview.StorageController.ClearFlags.ALL_CACHES));
+            }
+        }, "neconyan-cache-trim").start();
+    }
+
+    private long dirSize(java.io.File dir) {
+        long total = 0;
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return 0;
+        for (java.io.File f : files) {
+            total += f.isDirectory() ? dirSize(f) : f.length();
+            if (total > 200L * 1024 * 1024) return total;
+        }
+        return total;
     }
 
     @Override
