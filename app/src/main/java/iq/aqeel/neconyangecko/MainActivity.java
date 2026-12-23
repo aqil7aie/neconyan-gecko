@@ -429,6 +429,8 @@ public class MainActivity extends Activity {
         updateZoomLabel();
         pushZoomState();
         scheduleFade();
+        // UA mode only takes effect on the next load.
+        session.reload();
     }
 
     private void pushZoomState() {
