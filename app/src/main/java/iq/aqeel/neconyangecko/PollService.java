@@ -1,0 +1,207 @@
+package iq.aqeel.neconyangecko;
+
+import android.app.Notification;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.IBinder;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Set;
+
+/**
+ * Local delivery for Neconyan DMs.
+ *
+ * Neconyan's server only accepts Web Push subscriptions whose
+ * endpoint is a trusted HTTPS push host, so a phone-local
+ * endpoint is rejected by design. The subscription handshake
+ * still runs through GeckoView's WebPushDelegate (see
+ * MainActivity), and actual delivery happens here: this
+ * foreground service polls the local server's conversation
+ * store and raises a real Android notification for every new
+ * incoming message. Everything stays on the phone.
+ */
+public class PollService extends Service {
+    static final String PREFS = "neconyan_gecko";
+    static final String KEY_ENABLED = "notifications_enabled";
+    private static final String BASE = "http://127.0.0.1:4433";
+    private static final long INTERVAL_MS = 45_000;
+
+    private Thread worker;
+    private volatile boolean running;
+    private final Set<String> seenIds = new HashSet<>();
+    private boolean baselineDone;
+    private long knownVersion = -1;
+    private String cookie;
+    private String csrf;
+
+    static boolean isEnabled(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_ENABLED, false);
+    }
+
+    static void setEnabled(Context ctx, boolean enabled) {
+        ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putBoolean(KEY_ENABLED, enabled).apply();
+        if (enabled) start(ctx);
+        else ctx.stopService(new Intent(ctx, PollService.class));
+    }
+
+    static void start(Context ctx) {
+        Intent intent = new Intent(ctx, PollService.class);
+        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent);
+        else ctx.startService(intent);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        Notify.ensureChannels(this);
+        Notification n = new Notification.Builder(this, Notify.CHANNEL_SERVICE)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("Neconyan")
+                .setContentText("الإشعارات شغالة")
+                .setContentIntent(Notify.openApp(this))
+                .setOngoing(true)
+                .build();
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(1, n);
+        }
+        if (worker == null || !worker.isAlive()) {
+            running = true;
+            worker = new Thread(this::loop, "neconyan-poll");
+            worker.setDaemon(true);
+            worker.start();
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        running = false;
+        if (worker != null) worker.interrupt();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private void loop() {
+        while (running) {
+            try {
+                pollOnce();
+            } catch (Exception ignored) {
+                // Server off or auth required: stay quiet, retry.
+                cookie = null;
+                csrf = null;
+            }
+            try {
+                Thread.sleep(INTERVAL_MS);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
+    private void ensureSession() throws Exception {
+        if (csrf != null) return;
+        HttpURLConnection conn = (HttpURLConnection) new URL(BASE + "/csrf-token").openConnection();
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(5000);
+        String setCookie = conn.getHeaderField("Set-Cookie");
+        if (setCookie != null) cookie = setCookie.split(";", 2)[0];
+        String body = readAll(conn);
+        csrf = new JSONObject(body).optString("token", null);
+        if (csrf == null) csrf = new JSONObject(body).optString("csrfToken", "");
+    }
+
+    private void pollOnce() throws Exception {
+        ensureSession();
+        HttpURLConnection conn = (HttpURLConnection) new URL(
+                BASE + "/api/neconyan-conversation/store/get").openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(15000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json");
+        if (cookie != null) conn.setRequestProperty("Cookie", cookie);
+        if (csrf != null && !csrf.isEmpty()) conn.setRequestProperty("X-CSRF-Token", csrf);
+        JSONObject payload = new JSONObject();
+        if (knownVersion >= 0) payload.put("knownVersion", knownVersion);
+        try (OutputStream out = conn.getOutputStream()) {
+            out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        if (conn.getResponseCode() != 200) {
+            cookie = null;
+            csrf = null;
+            return;
+        }
+        JSONObject response = new JSONObject(readAll(conn));
+        if (response.optBoolean("unchanged")) return;
+        knownVersion = response.optLong("version", knownVersion);
+        JSONObject store = response.optJSONObject("store");
+        if (store == null) return;
+        scan(store);
+        baselineDone = true;
+    }
+
+    /** Recursively find branch objects (messages + unread). */
+    private void scan(Object node) {
+        if (node instanceof JSONObject) {
+            JSONObject obj = (JSONObject) node;
+            JSONArray messages = obj.optJSONArray("messages");
+            if (messages != null && obj.has("unread")) {
+                int unread = obj.optInt("unread", 0);
+                for (int i = 0; i < messages.length(); i++) {
+                    JSONObject msg = messages.optJSONObject(i);
+                    if (msg == null) continue;
+                    String id = msg.optString("id", "");
+                    if (id.isEmpty() || !seenIds.add(id)) continue;
+                    String role = msg.optString("role", "");
+                    if (!baselineDone || unread <= 0) continue;
+                    if ("user".equals(role) || "system".equals(role)) continue;
+                    String name = msg.optString("name", "Neconyan");
+                    String body = msg.optString("mes", "");
+                    Notify.show(this, id.hashCode(),
+                            "رسالة جديدة من " + name, strip(body));
+                }
+            }
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) scan(obj.opt(keys.next()));
+        } else if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) scan(arr.opt(i));
+        }
+    }
+
+    private static String strip(String text) {
+        String clean = text.replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim();
+        return clean.length() > 240 ? clean.substring(0, 240) : clean;
+    }
+
+    private static String readAll(HttpURLConnection conn) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            char[] buf = new char[8192];
+            int read;
+            while ((read = reader.read(buf)) > 0) sb.append(buf, 0, read);
+        }
+        return sb.toString();
+    }
+}

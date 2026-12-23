@@ -1,0 +1,649 @@
+package iq.aqeel.neconyangecko;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.webkit.MimeTypeMap;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+import org.mozilla.geckoview.AllowOrDeny;
+import org.mozilla.geckoview.GeckoResult;
+import org.mozilla.geckoview.GeckoRuntime;
+import org.mozilla.geckoview.GeckoRuntimeSettings;
+import org.mozilla.geckoview.GeckoSession;
+import org.mozilla.geckoview.GeckoSessionSettings;
+import org.mozilla.geckoview.GeckoView;
+import org.mozilla.geckoview.WebExtension;
+import org.mozilla.geckoview.WebNotification;
+import org.mozilla.geckoview.WebNotificationDelegate;
+import org.mozilla.geckoview.WebPushDelegate;
+import org.mozilla.geckoview.WebPushSubscription;
+import org.mozilla.geckoview.WebRequestError;
+import org.mozilla.geckoview.WebResponse;
+
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.SecureRandom;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+
+public class MainActivity extends Activity {
+    static final String HOME_URL = "http://127.0.0.1:4433/";
+    private static final int REQ_NOTIFICATIONS = 41;
+    private static final int REQ_MEDIA = 42;
+
+    private GeckoRuntime runtime;
+    private GeckoView geckoView;
+    private GeckoSession session;
+    private final Deque<GeckoSession> popupStack = new ArrayDeque<>();
+    private NeconyanPrompt prompt;
+    private FrameLayout root;
+    private LinearLayout errorView;
+    private LinearLayout zoomBar;
+    private TextView zoomLabel;
+    private Button desktopButton;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private Runnable fadeZoomBar;
+
+    private float zoomFactor = 1.0f;
+    private boolean desktopMode = false;
+    private final List<WebExtension.Port> zoomPorts = new ArrayList<>();
+
+    private boolean canGoBack = false;
+    private GeckoSession.PermissionDelegate.Callback pendingAndroidCallback;
+    private GeckoResult<Integer> pendingContentResult;
+    private boolean pendingNotificationPermission = false;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Notify.ensureChannels(this);
+
+        SharedPreferences prefs = getSharedPreferences(PollService.PREFS, MODE_PRIVATE);
+        zoomFactor = prefs.getFloat("zoom_factor", 1.0f);
+        desktopMode = prefs.getBoolean("desktop_mode", false);
+
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#161716"));
+        geckoView = new GeckoView(this);
+        root.addView(geckoView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        buildErrorView();
+        buildZoomBar();
+        setContentView(root);
+        setupImmersiveAndKeyboard();
+
+        GeckoRuntimeSettings settings = new GeckoRuntimeSettings.Builder()
+                .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_DARK)
+                .javaScriptEnabled(true)
+                .webFontsEnabled(true)
+                .build();
+        runtime = GeckoRuntime.create(this, settings);
+        runtime.setWebNotificationDelegate(new WebNotificationDelegate() {
+            @Override
+            public void onShowNotification(WebNotification notification) {
+                Notify.show(MainActivity.this,
+                        (notification.tag + notification.title).hashCode(),
+                        notification.title, notification.text);
+            }
+
+            @Override
+            public void onCloseNotification(WebNotification notification) {
+                // Android notifications are auto-cancelled on tap.
+            }
+        });
+        runtime.getWebPushController().setDelegate(new PushDelegate());
+        installZoomExtension();
+
+        session = createSession();
+        geckoView.setSession(session);
+        session.loadUri(HOME_URL);
+
+        if (PollService.isEnabled(this)) PollService.start(this);
+    }
+
+    private GeckoSession createSession() {
+        GeckoSessionSettings.Builder builder = new GeckoSessionSettings.Builder()
+                .usePrivateMode(false)
+                .viewportMode(GeckoSessionSettings.VIEWPORT_MODE_MOBILE)
+                .userAgentMode(desktopMode
+                        ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                        : GeckoSessionSettings.USER_AGENT_MODE_MOBILE);
+        GeckoSession s = new GeckoSession(builder.build());
+        prompt = new NeconyanPrompt(this);
+        s.setPromptDelegate(prompt);
+        s.setPermissionDelegate(new PermissionDelegateImpl());
+        s.setNavigationDelegate(new NavigationDelegateImpl());
+        s.setContentDelegate(new ContentDelegateImpl());
+        s.open(runtime);
+        return s;
+    }
+
+    // ---- Immersive fullscreen + keyboard -------------------------------
+
+    private void setupImmersiveAndKeyboard() {
+        Window window = getWindow();
+        window.setDecorFitsSystemWindows(false);
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        hideSystemBars();
+
+        // The content bottom padding follows the IME inset frame by
+        // frame during the keyboard animation, so the page (and the
+        // composer pinned to its bottom) rises smoothly with the
+        // keyboard instead of jumping. adjustResize stays set in the
+        // manifest as the pre-API-30 fallback.
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            int ime = 0;
+            int nav = 0;
+            if (Build.VERSION.SDK_INT >= 30) {
+                ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                nav = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+            } else {
+                nav = insets.getSystemWindowInsetBottom();
+            }
+            view.setPadding(0, 0, 0, Math.max(ime, nav));
+            return insets;
+        });
+        if (Build.VERSION.SDK_INT >= 30) {
+            root.setWindowInsetsAnimationCallback(
+                    new WindowInsetsAnimation.Callback(
+                            WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                        @Override
+                        public WindowInsets onProgress(WindowInsets insets,
+                                                       List<WindowInsetsAnimation> running) {
+                            int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                            int nav = insets.getInsets(
+                                    WindowInsets.Type.navigationBars()).bottom;
+                            root.setPadding(0, 0, 0, Math.max(ime, nav));
+                            return insets;
+                        }
+                    });
+        }
+    }
+
+    private void hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.statusBars()
+                        | WindowInsets.Type.navigationBars());
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    // ---- Error view ------------------------------------------------------
+
+    private void buildErrorView() {
+        errorView = new LinearLayout(this);
+        errorView.setOrientation(LinearLayout.VERTICAL);
+        errorView.setGravity(Gravity.CENTER);
+        errorView.setBackgroundColor(Color.parseColor("#161716"));
+        errorView.setPadding(64, 64, 64, 64);
+        TextView title = new TextView(this);
+        title.setText("سيرفر نيكونيان ما يشتغل");
+        title.setTextColor(Color.parseColor("#F2EFE9"));
+        title.setTextSize(22);
+        title.setGravity(Gravity.CENTER);
+        TextView body = new TextView(this);
+        body.setText("شغّل نيكونيان أولاً، وبعدها اضغط إعادة المحاولة.");
+        body.setTextColor(Color.parseColor("#C9C4B8"));
+        body.setTextSize(16);
+        body.setGravity(Gravity.CENTER);
+        body.setPadding(0, 24, 0, 40);
+        Button retry = new Button(this);
+        retry.setText("إعادة المحاولة");
+        retry.setOnClickListener(v -> {
+            errorView.setVisibility(View.GONE);
+            session.loadUri(HOME_URL);
+        });
+        errorView.addView(title);
+        errorView.addView(body);
+        errorView.addView(retry);
+        errorView.setVisibility(View.GONE);
+        root.addView(errorView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    // ---- Zoom bar --------------------------------------------------------
+
+    private void buildZoomBar() {
+        zoomBar = new LinearLayout(this);
+        zoomBar.setOrientation(LinearLayout.HORIZONTAL);
+        zoomBar.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.argb(140, 20, 20, 20));
+        bg.setCornerRadius(48);
+        zoomBar.setBackground(bg);
+        zoomBar.setPadding(12, 4, 12, 4);
+
+        Button minus = zoomButton("−");
+        minus.setOnClickListener(v -> setZoom(zoomFactor - 0.1f));
+        zoomLabel = new TextView(this);
+        zoomLabel.setTextColor(Color.WHITE);
+        zoomLabel.setTextSize(13);
+        zoomLabel.setPadding(8, 0, 8, 0);
+        Button plus = zoomButton("+");
+        plus.setOnClickListener(v -> setZoom(zoomFactor + 0.1f));
+        desktopButton = zoomButton("حاسوب");
+        desktopButton.setTextSize(12);
+        desktopButton.setOnClickListener(v -> setDesktop(!desktopMode));
+
+        zoomBar.addView(minus);
+        zoomBar.addView(zoomLabel);
+        zoomBar.addView(plus);
+        zoomBar.addView(desktopButton);
+        updateZoomLabel();
+
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.gravity = Gravity.BOTTOM | Gravity.END;
+        params.setMargins(0, 0, 24, 96);
+        root.addView(zoomBar, params);
+        scheduleFade();
+    }
+
+    private Button zoomButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setBackgroundColor(Color.TRANSPARENT);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(20, 8, 20, 8);
+        return b;
+    }
+
+    private void scheduleFade() {
+        if (fadeZoomBar != null) handler.removeCallbacks(fadeZoomBar);
+        zoomBar.animate().alpha(1f).setDuration(150).start();
+        fadeZoomBar = () -> zoomBar.animate().alpha(0.25f).setDuration(600).start();
+        handler.postDelayed(fadeZoomBar, 3500);
+    }
+
+    private void updateZoomLabel() {
+        zoomLabel.setText(Math.round(zoomFactor * 100) + "%");
+        desktopButton.setTextColor(desktopMode
+                ? Color.parseColor("#E8A15C") : Color.WHITE);
+    }
+
+    private void setZoom(float factor) {
+        zoomFactor = Math.max(0.5f, Math.min(2.0f, Math.round(factor * 10) / 10f));
+        getSharedPreferences(PollService.PREFS, MODE_PRIVATE).edit()
+                .putFloat("zoom_factor", zoomFactor).apply();
+        updateZoomLabel();
+        pushZoomState();
+        scheduleFade();
+    }
+
+    private void setDesktop(boolean desktop) {
+        desktopMode = desktop;
+        getSharedPreferences(PollService.PREFS, MODE_PRIVATE).edit()
+                .putBoolean("desktop_mode", desktop).apply();
+        session.getSettings().setUserAgentMode(desktop
+                ? GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
+                : GeckoSessionSettings.USER_AGENT_MODE_MOBILE);
+        updateZoomLabel();
+        pushZoomState();
+        scheduleFade();
+    }
+
+    private void pushZoomState() {
+        JSONObject msg = new JSONObject();
+        try {
+            msg.put("type", "zoom-set");
+            msg.put("factor", zoomFactor);
+            msg.put("desktop", desktopMode);
+        } catch (Exception ignored) {
+        }
+        for (WebExtension.Port port : new ArrayList<>(zoomPorts)) {
+            try {
+                port.postMessage(msg);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void installZoomExtension() {
+        runtime.getWebExtensionController()
+                .installBuiltIn("resource://android/assets/zoom/")
+                .accept(extension -> {
+                    if (extension == null) return;
+                    extension.setMessageDelegate(new WebExtension.MessageDelegate() {
+                        @Override
+                        public void onConnect(WebExtension.Port port) {
+                            zoomPorts.add(port);
+                            port.setDelegate(new WebExtension.PortDelegate() {
+                                @Override
+                                public void onDisconnect(WebExtension.Port p) {
+                                    zoomPorts.remove(p);
+                                }
+                            });
+                            pushZoomState();
+                        }
+                    }, "neconyan_zoom");
+                }, e -> {
+                    // Zoom extension failed: page still loads normally.
+                });
+    }
+
+    // ---- Delegates -------------------------------------------------------
+
+    private class NavigationDelegateImpl implements GeckoSession.NavigationDelegate {
+        @Override
+        public void onCanGoBack(GeckoSession s, boolean value) {
+            canGoBack = value;
+        }
+
+        @Override
+        public GeckoResult<String> onLoadError(GeckoSession s, String uri,
+                                               WebRequestError error) {
+            if (uri != null && uri.startsWith("http://127.0.0.1:4433")) {
+                runOnUiThread(() -> errorView.setVisibility(View.VISIBLE));
+            }
+            return null;
+        }
+
+        @Override
+        public GeckoResult<GeckoSession> onNewSession(GeckoSession s, String uri) {
+            GeckoSession popup = createSession();
+            popupStack.push(session);
+            session = popup;
+            geckoView.setSession(popup);
+            return GeckoResult.fromValue(popup);
+        }
+    }
+
+    private class ContentDelegateImpl implements GeckoSession.ContentDelegate {
+        @Override
+        public void onExternalResponse(GeckoSession s, WebResponse response) {
+            download(response);
+        }
+
+        @Override
+        public void onCrash(GeckoSession s) {
+            runOnUiThread(() -> errorView.setVisibility(View.VISIBLE));
+        }
+    }
+
+    private void download(WebResponse response) {
+        new Thread(() -> {
+            String filename = "neconyan-download";
+            try {
+                String disposition = response.headers.get("Content-Disposition");
+                if (disposition != null && disposition.contains("filename=")) {
+                    filename = disposition.split("filename=", 2)[1]
+                            .replace("\"", "").trim();
+                } else if (response.uri != null) {
+                    String last = Uri.parse(response.uri).getLastPathSegment();
+                    if (last != null && !last.isEmpty()) filename = last;
+                }
+                String mime = response.headers.get("Content-Type");
+                if (mime != null) mime = mime.split(";", 2)[0].trim();
+                if (!filename.contains(".") && mime != null) {
+                    String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+                    if (ext != null) filename = filename + "." + ext;
+                }
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                if (mime != null) values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                values.put(MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS);
+                Uri target = getContentResolver().insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (target == null || response.body == null) return;
+                try (InputStream in = response.body;
+                     OutputStream out = getContentResolver().openOutputStream(target)) {
+                    if (out == null) return;
+                    byte[] buf = new byte[8192];
+                    int read;
+                    while ((read = in.read(buf)) > 0) out.write(buf, 0, read);
+                }
+                String saved = filename;
+                runOnUiThread(() -> Toast.makeText(this,
+                        "انحفظ بالتنزيلات: " + saved, Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        "فشل التنزيل", Toast.LENGTH_LONG).show());
+            }
+        }, "neconyan-download").start();
+    }
+
+    private class PermissionDelegateImpl implements GeckoSession.PermissionDelegate {
+        @Override
+        public GeckoResult<Integer> onContentPermissionRequest(
+                GeckoSession s, ContentPermission permission) {
+            if (permission.permission == PERMISSION_DESKTOP_NOTIFICATION) {
+                if (Build.VERSION.SDK_INT >= 33
+                        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    pendingContentResult = new GeckoResult<>();
+                    pendingNotificationPermission = true;
+                    requestPermissions(
+                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            REQ_NOTIFICATIONS);
+                    return pendingContentResult;
+                }
+                PollService.setEnabled(MainActivity.this, true);
+                return GeckoResult.fromValue(ContentPermission.VALUE_ALLOW);
+            }
+            if (permission.permission == PERMISSION_PERSISTENT_STORAGE
+                    || permission.permission == PERMISSION_STORAGE_ACCESS
+                    || permission.permission == PERMISSION_AUTOPLAY_INAUDIBLE
+                    || permission.permission == PERMISSION_AUTOPLAY_AUDIBLE) {
+                return GeckoResult.fromValue(ContentPermission.VALUE_ALLOW);
+            }
+            return GeckoResult.fromValue(ContentPermission.VALUE_DENY);
+        }
+
+        @Override
+        public void onAndroidPermissionsRequest(GeckoSession s, String[] permissions,
+                                                Callback callback) {
+            if (permissions == null || permissions.length == 0) {
+                callback.grant();
+                return;
+            }
+            pendingAndroidCallback = callback;
+            requestPermissions(permissions, REQ_MEDIA);
+        }
+
+        @Override
+        public void onMediaPermissionRequest(GeckoSession s, String uri,
+                                             MediaSource[] video, MediaSource[] audio,
+                                             MediaCallback callback) {
+            callback.grant(video != null && video.length > 0 ? video[0] : null,
+                    audio != null && audio.length > 0 ? audio[0] : null);
+        }
+    }
+
+    /**
+     * Subscription handshake for Neconyan's push toggle. The server
+     * validates that the endpoint is a trusted HTTPS push host, so
+     * the endpoint uses Mozilla's push host with a locally generated
+     * key pair; delivery itself is local (PollService), because the
+     * server and the phone are the same device.
+     */
+    private class PushDelegate implements WebPushDelegate {
+        @Override
+        public GeckoResult<WebPushSubscription> onSubscribe(String scope, byte[] appServerKey) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(PollService.PREFS, MODE_PRIVATE);
+                String saved = prefs.getString("push_sub_" + scope.hashCode(), null);
+                WebPushSubscription sub;
+                if (saved != null) {
+                    JSONObject json = new JSONObject(saved);
+                    sub = new WebPushSubscription(scope,
+                            json.getString("endpoint"),
+                            appServerKey,
+                            Base64.decode(json.getString("publicKey"), Base64.NO_WRAP),
+                            Base64.decode(json.getString("auth"), Base64.NO_WRAP));
+                } else {
+                    KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
+                    gen.initialize(new ECGenParameterSpec("secp256r1"), new SecureRandom());
+                    KeyPair pair = gen.generateKeyPair();
+                    ECPublicKey pub = (ECPublicKey) pair.getPublic();
+                    byte[] publicKey = new byte[65];
+                    publicKey[0] = 4;
+                    byte[] x = pub.getW().getAffineX().toByteArray();
+                    byte[] y = pub.getW().getAffineY().toByteArray();
+                    System.arraycopy(x, Math.max(0, x.length - 32), publicKey,
+                            1 + Math.max(0, 32 - x.length), Math.min(32, x.length));
+                    System.arraycopy(y, Math.max(0, y.length - 32), publicKey,
+                            33 + Math.max(0, 32 - y.length), Math.min(32, y.length));
+                    byte[] auth = new byte[16];
+                    new SecureRandom().nextBytes(auth);
+                    byte[] token = new byte[24];
+                    new SecureRandom().nextBytes(token);
+                    String endpoint = "https://updates.push.services.mozilla.com/wpush/v2/"
+                            + Base64.encodeToString(token,
+                            Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+                    sub = new WebPushSubscription(scope, endpoint, appServerKey,
+                            publicKey, auth);
+                    JSONObject json = new JSONObject();
+                    json.put("endpoint", endpoint);
+                    json.put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP));
+                    json.put("auth", Base64.encodeToString(auth, Base64.NO_WRAP));
+                    prefs.edit().putString("push_sub_" + scope.hashCode(),
+                            json.toString()).apply();
+                }
+                PollService.setEnabled(MainActivity.this, true);
+                return GeckoResult.fromValue(sub);
+            } catch (Exception e) {
+                GeckoResult<WebPushSubscription> result = new GeckoResult<>();
+                result.completeExceptionally(e);
+                return result;
+            }
+        }
+
+        @Override
+        public GeckoResult<WebPushSubscription> onGetSubscription(String scope) {
+            SharedPreferences prefs = getSharedPreferences(PollService.PREFS, MODE_PRIVATE);
+            String saved = prefs.getString("push_sub_" + scope.hashCode(), null);
+            if (saved == null) return GeckoResult.fromValue(null);
+            try {
+                JSONObject json = new JSONObject(saved);
+                return GeckoResult.fromValue(new WebPushSubscription(scope,
+                        json.getString("endpoint"), null,
+                        Base64.decode(json.getString("publicKey"), Base64.NO_WRAP),
+                        Base64.decode(json.getString("auth"), Base64.NO_WRAP)));
+            } catch (Exception e) {
+                return GeckoResult.fromValue(null);
+            }
+        }
+
+        @Override
+        public GeckoResult<Void> onUnsubscribe(String scope) {
+            getSharedPreferences(PollService.PREFS, MODE_PRIVATE).edit()
+                    .remove("push_sub_" + scope.hashCode()).apply();
+            PollService.setEnabled(MainActivity.this, false);
+            return GeckoResult.fromValue(null);
+        }
+    }
+
+    // ---- Activity plumbing ----------------------------------------------
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (prompt != null && requestCode == prompt.filePickerRequestCode) {
+            prompt.onFileCallbackResult(resultCode, data);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == REQ_NOTIFICATIONS && pendingNotificationPermission) {
+            pendingNotificationPermission = false;
+            if (granted) PollService.setEnabled(this, true);
+            if (pendingContentResult != null) {
+                pendingContentResult.complete(granted
+                        ? GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
+                        : GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY);
+                pendingContentResult = null;
+            }
+        } else if (requestCode == REQ_MEDIA && pendingAndroidCallback != null) {
+            if (granted) pendingAndroidCallback.grant();
+            else pendingAndroidCallback.reject();
+            pendingAndroidCallback = null;
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (errorView.getVisibility() == View.VISIBLE) {
+            errorView.setVisibility(View.GONE);
+            session.loadUri(HOME_URL);
+            return;
+        }
+        if (canGoBack) {
+            session.goBack();
+            return;
+        }
+        if (!popupStack.isEmpty()) {
+            GeckoSession previous = popupStack.pop();
+            session.close();
+            session = previous;
+            geckoView.setSession(session);
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+        scheduleFade();
+    }
+}

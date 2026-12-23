@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "Neconyan Zoom",
+  "version": "1.0",
+  "browser_specific_settings": { "gecko": { "id": "zoom@neconyan.gecko" } },
+  "permissions": ["nativeMessaging"],
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["zoom.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}
