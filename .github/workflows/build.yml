@@ -22,7 +22,7 @@ jobs:
       - name: Show build errors
         if: failure()
         run: |
-          grep -E "error:|FAILED|What went wrong|Could not|Execution failed|> " build.log | head -n 60 | while IFS= read -r line; do echo "::error::$line"; done
+          grep -E "error:|FAILED|What went wrong|Could not|Execution failed|Caused by|FAILURE" -A 4 build.log | head -n 60 | while IFS= read -r line; do echo "::error::$line"; done
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release-unsigned.apk NeconyanGecko-v0.1.0-arm64.apk || cp app/build/outputs/apk/release/*.apk NeconyanGecko-v0.1.0-arm64.apk
       - name: Sign with debug key
