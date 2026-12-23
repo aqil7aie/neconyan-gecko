@@ -28,6 +28,7 @@
         </activity>
         <service
             android:name=".PollService"
+            android:process=":poll"
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="specialUse">

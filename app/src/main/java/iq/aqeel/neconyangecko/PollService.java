@@ -38,6 +38,7 @@ public class PollService extends Service {
     static final String PREFS = "neconyan_gecko";
     static final String KEY_ENABLED = "notifications_enabled";
     static final String ACTION_STOP = "iq.aqeel.neconyangecko.STOP_POLL";
+    static final String ACTION_CLOSE_APP = "iq.aqeel.neconyangecko.CLOSE_APP";
     static final String KEY_APP_OFF = "app_off_until_open";
     private static final String BASE = "http://127.0.0.1:4433";
     // Loopback poll with knownVersion: an unchanged check is one
@@ -83,34 +84,38 @@ public class PollService extends Service {
                 .setLargeIcon(android.graphics.BitmapFactory.decodeResource(
                         getResources(), R.drawable.ic_notification_large))
                 .setContentTitle("Neconyan")
-                .setContentText(text)
+                .setContentText(text + batteryNote())
                 .setContentIntent(Notify.openApp(this))
                 .setOngoing(true)
                 .addAction(new Notification.Action.Builder(null, "إطفاء التطبيق", stop).build())
                 .build();
     }
 
+    private String batteryNote() {
+        android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+        boolean exempt = pm != null
+                && pm.isIgnoringBatteryOptimizations(getPackageName());
+        return exempt ? "" : " · بدون استثناء بطارية";
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            // "إطفاء التطبيق": off means the whole app, not
-            // just notifications. Persist app-off so sticky
-            // restart/boot do not revive it; opening the app
-            // clears it and notifications resume if enabled.
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean(KEY_APP_OFF, true).commit();
-            running = false;
-            if (worker != null) worker.interrupt();
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
-            android.os.Process.killProcess(android.os.Process.myPid());
-            return START_NOT_STICKY;
+            // "إطفاء التطبيق" (Aqil, v0.2.3 verdict): the app
+            // itself goes off, but notifications keep arriving
+            // by force while enabled inside Neconyan. This
+            // service lives in its own :poll process, so ask
+            // the UI process to close and keep polling here.
+            // Nothing is persisted against notifications.
+            Intent close = new Intent(ACTION_CLOSE_APP);
+            close.setPackage(getPackageName());
+            sendBroadcast(close);
+            // Fall through: (re)assert the foreground service
+            // so the notification and polling stay alive.
         }
-        if (getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(KEY_APP_OFF, false)) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
+        // Clear any legacy app-off flag from v0.2.3.
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove(KEY_APP_OFF).apply();
         Notify.ensureChannels(this);
         Notification n = serviceNotification("الإشعارات شغالة");
         if (Build.VERSION.SDK_INT >= 34) {
@@ -135,8 +140,7 @@ public class PollService extends Service {
         // Exiting/swiping the app must not kill notifications
         // (Pocket behaviour Aqil asked for): schedule an
         // immediate restart unless explicitly switched off.
-        if (isEnabled(this) && !getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(KEY_APP_OFF, false)) {
+        if (isEnabled(this)) {
             scheduleRestart(this);
         }
         super.onTaskRemoved(rootIntent);
@@ -158,8 +162,7 @@ public class PollService extends Service {
     public void onDestroy() {
         running = false;
         if (worker != null) worker.interrupt();
-        if (isEnabled(this) && !getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getBoolean(KEY_APP_OFF, false)) {
+        if (isEnabled(this)) {
             scheduleRestart(this);
         }
         super.onDestroy();

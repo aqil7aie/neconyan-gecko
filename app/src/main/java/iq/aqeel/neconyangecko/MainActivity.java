@@ -2,7 +2,10 @@ package iq.aqeel.neconyangecko;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
 import android.content.ContentValues;
+import android.content.Context;
+import android.content.IntentFilter;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -98,11 +101,27 @@ public class MainActivity extends Activity {
     private GeckoSession.PermissionDelegate.Callback pendingAndroidCallback;
     private GeckoResult<Integer> pendingContentResult;
     private boolean pendingNotificationPermission = false;
+    // "إطفاء التطبيق" from the notification closes this UI
+    // process only. PollService runs in its own :poll process,
+    // so notifications keep arriving while the app is off.
+    private final BroadcastReceiver closeAppReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            finishAndRemoveTask();
+            handler.postDelayed(() ->
+                    android.os.Process.killProcess(android.os.Process.myPid()), 250);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Notify.ensureChannels(this);
+        IntentFilter closeFilter = new IntentFilter(PollService.ACTION_CLOSE_APP);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(closeAppReceiver, closeFilter, RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(closeAppReceiver, closeFilter);
+        }
 
         SharedPreferences prefs = getSharedPreferences(PollService.PREFS, MODE_PRIVATE);
         zoomFactor = prefs.getFloat("zoom_factor", 1.0f);
@@ -210,9 +229,9 @@ public class MainActivity extends Activity {
         handler.postDelayed(load, 3000);
         installZoomExtension(load);
 
-        // Opening the app clears an explicit off from the
-        // notification; notifications then resume if enabled.
-        prefs.edit().putBoolean(PollService.KEY_APP_OFF, false).apply();
+        // Clear the legacy v0.2.3 app-off flag: turning the app
+        // off no longer stops notifications at all.
+        prefs.edit().remove(PollService.KEY_APP_OFF).apply();
         if (PollService.isEnabled(this)) {
             PollService.start(this);
             requestBatteryExemptionOnce(prefs);
@@ -759,6 +778,7 @@ public class MainActivity extends Activity {
                     return pendingContentResult;
                 }
                 PollService.setEnabled(MainActivity.this, true);
+                requestBatteryExemptionOnce(getSharedPreferences(PollService.PREFS, MODE_PRIVATE));
                 return GeckoResult.fromValue(ContentPermission.VALUE_ALLOW);
             }
             if (permission.permission == PERMISSION_PERSISTENT_STORAGE
@@ -841,6 +861,7 @@ public class MainActivity extends Activity {
                             json.toString()).apply();
                 }
                 PollService.setEnabled(MainActivity.this, true);
+                requestBatteryExemptionOnce(getSharedPreferences(PollService.PREFS, MODE_PRIVATE));
                 return GeckoResult.fromValue(sub);
             } catch (Exception e) {
                 GeckoResult<WebPushSubscription> result = new GeckoResult<>();
@@ -892,7 +913,7 @@ public class MainActivity extends Activity {
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (requestCode == REQ_NOTIFICATIONS && pendingNotificationPermission) {
             pendingNotificationPermission = false;
-            if (granted) PollService.setEnabled(this, true);
+            if (granted) { PollService.setEnabled(this, true); requestBatteryExemptionOnce(getSharedPreferences(PollService.PREFS, MODE_PRIVATE)); }
             if (pendingContentResult != null) {
                 pendingContentResult.complete(granted
                         ? GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW
@@ -979,10 +1000,10 @@ public class MainActivity extends Activity {
 
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
-        container.setBackgroundColor(Color.parseColor("#141414"));
+        container.setBackgroundColor(Color.parseColor("#161616"));
         container.setPadding(32, 16, 32, 16);
         ListView listView = new ListView(this);
-        listView.setBackgroundColor(Color.parseColor("#141414"));
+        listView.setBackgroundColor(Color.parseColor("#161616"));
         listView.setDivider(new ColorDrawable(Color.parseColor("#2A2A2A")));
         listView.setDividerHeight(1);
         listView.setChoiceMode(multiple
@@ -990,8 +1011,20 @@ public class MainActivity extends Activity {
         final List<Integer> visible = new ArrayList<>();
         for (int i = 0; i < labels.size(); i++) visible.add(i);
         Runnable render = () -> {
+            // The adapter MUST report the visible count: an
+            // ArrayAdapter built without items has count 0, so
+            // ListView rendered nothing and every list dialog
+            // was empty (v0.2.3 phone verdict) even though the
+            // options had arrived from the page.
             ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
                     android.R.layout.simple_list_item_checked) {
+                @Override public int getCount() { return visible.size(); }
+                @Override public String getItem(int pos) {
+                    return labels.get(visible.get(pos));
+                }
+                @Override public long getItemId(int pos) {
+                    return visible.get(pos);
+                }
                 @Override public boolean isEnabled(int pos) {
                     return !disabled.get(visible.get(pos));
                 }
@@ -1002,7 +1035,9 @@ public class MainActivity extends Activity {
                     view.setText(labels.get(original));
                     view.setTextSize(17);
                     view.setPadding(24, 28, 24, 28);
-                    view.setBackgroundColor(Color.parseColor("#141414"));
+                    view.setBackgroundColor(selected.contains(original)
+                            ? Color.parseColor("#2B2118")
+                            : Color.parseColor("#161616"));
                     view.setTextColor(disabled.get(original)
                             ? Color.parseColor("#666666")
                             : selected.contains(original)
@@ -1021,7 +1056,11 @@ public class MainActivity extends Activity {
             search.setSingleLine(true);
             search.setTextColor(Color.WHITE);
             search.setHintTextColor(Color.parseColor("#888888"));
-            search.setBackgroundColor(Color.parseColor("#1E1E1E"));
+            GradientDrawable searchBg = new GradientDrawable();
+            searchBg.setColor(Color.parseColor("#222222"));
+            searchBg.setCornerRadius(28);
+            search.setBackground(searchBg);
+            search.setPadding(36, 28, 36, 28);
             search.addTextChangedListener(new TextWatcher() {
                 public void beforeTextChanged(CharSequence t, int a, int b, int c) {}
                 public void onTextChanged(CharSequence t, int a, int b, int c) {
@@ -1042,8 +1081,14 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 840));
         render.run();
         selectDialogOpen = true;
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextColor(Color.WHITE);
+        titleView.setTextSize(20);
+        titleView.setPadding(48, 40, 48, 8);
+        titleView.setBackgroundColor(Color.parseColor("#161616"));
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle(title)
+                .setCustomTitle(titleView)
                 .setView(container)
                 .setNegativeButton("إلغاء", (d, w) -> selectDialogOpen = false)
                 .setOnCancelListener(d -> selectDialogOpen = false);
@@ -1065,8 +1110,10 @@ public class MainActivity extends Activity {
         }
         AlertDialog dialog = builder.create();
         if (dialog.getWindow() != null) {
-            dialog.getWindow().setBackgroundDrawable(
-                    new ColorDrawable(Color.parseColor("#141414")));
+            GradientDrawable windowBg = new GradientDrawable();
+            windowBg.setColor(Color.parseColor("#161616"));
+            windowBg.setCornerRadius(36);
+            dialog.getWindow().setBackgroundDrawable(windowBg);
         }
         listView.setOnItemClickListener((parent, view, pos, rowId) -> {
             int original = visible.get(pos);
@@ -1087,16 +1134,23 @@ public class MainActivity extends Activity {
             }
         });
         dialog.show();
+        android.widget.Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (cancel != null) cancel.setTextColor(Color.parseColor("#FFB74D"));
+        android.widget.Button done = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (done != null) done.setTextColor(Color.parseColor("#FFB74D"));
     }
 
+    private boolean batteryExemptionAskedThisSession = false;
     private void requestBatteryExemptionOnce(SharedPreferences prefs) {
         // OEM battery managers kill even foreground services;
         // Pocket-style persistence needs the exemption. Asked
-        // once, only while notifications are enabled.
-        if (prefs.getBoolean("battery_exemption_asked", false)) return;
+        // whenever notifications are enabled and the exemption
+        // is still missing (once per app session, so declining
+        // does not nag, but enabling later asks again).
+        if (batteryExemptionAskedThisSession) return;
         android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
         if (pm == null || pm.isIgnoringBatteryOptimizations(getPackageName())) return;
-        prefs.edit().putBoolean("battery_exemption_asked", true).apply();
+        batteryExemptionAskedThisSession = true;
         try {
             startActivity(new Intent(
                     android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -1106,6 +1160,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try { unregisterReceiver(closeAppReceiver); } catch (Exception ignored) {}
         // Close page sessions so an exited app leaves no live
         // page behind competing with the next open. The poll
         // service is separate and keeps notifications alive.

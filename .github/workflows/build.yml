@@ -24,7 +24,7 @@ jobs:
         run: |
           grep -m1 -A 25 "What went wrong" build.log | while IFS= read -r line; do echo "::error::$line"; done
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release-unsigned.apk NeconyanGecko-v0.2.3-arm64.apk || cp app/build/outputs/apk/release/*.apk NeconyanGecko-v0.2.3-arm64.apk
+        run: cp app/build/outputs/apk/release/app-release-unsigned.apk NeconyanGecko-v0.2.4-arm64.apk || cp app/build/outputs/apk/release/*.apk NeconyanGecko-v0.2.4-arm64.apk
       - name: Sign with fixed key
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
@@ -32,17 +32,17 @@ jobs:
           # Fixed signing key from the repo secret so every
           # release installs over the previous one. v0.1.0 used a
           # throwaway key generated on the runner, which is why
-          # v0.2.3 cannot install over v0.1.0 (see release notes).
+          # v0.2.4 cannot install over v0.1.0 (see release notes).
           KEYSTORE="$RUNNER_TEMP/signing.keystore"
           echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$KEYSTORE"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)
-          "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out NeconyanGecko-v0.2.3-arm64-signed.apk NeconyanGecko-v0.2.3-arm64.apk
-          mv NeconyanGecko-v0.2.3-arm64-signed.apk NeconyanGecko-v0.2.3-arm64.apk
-          "$APKSIGNER" verify --verbose NeconyanGecko-v0.2.3-arm64.apk
-          ls -lh NeconyanGecko-v0.2.3-arm64.apk
+          "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out NeconyanGecko-v0.2.4-arm64-signed.apk NeconyanGecko-v0.2.4-arm64.apk
+          mv NeconyanGecko-v0.2.4-arm64-signed.apk NeconyanGecko-v0.2.4-arm64.apk
+          "$APKSIGNER" verify --verbose NeconyanGecko-v0.2.4-arm64.apk
+          ls -lh NeconyanGecko-v0.2.4-arm64.apk
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete v0.2.3 --yes --cleanup-tag || true
-          gh release create v0.2.3 NeconyanGecko-v0.2.3-arm64.apk --title "Neconyan Gecko v0.2.3" --notes "يثبّت فوق v0.2.2 بنفس المفتاح ويحفظ البيانات. إصلاحات: قائمة المزودين بحل لوتس هوب، الإشعارات تصمد بعد الخروج وإعادة التشغيل، زر إطفاء التطبيق من الإشعار، وتخفيف تعليق الصفحة."
+          gh release delete v0.2.4 --yes --cleanup-tag || true
+          gh release create v0.2.4 NeconyanGecko-v0.2.4-arm64.apk --title "Neconyan Gecko v0.2.4" --notes "يثبّت فوق v0.2.3 بنفس المفتاح ويحفظ البيانات. إصلاحات: قائمة المزودين تظهر خياراتها، وزر إطفاء التطبيق يغلق التطبيق وتبقى الإشعارات توصل."
