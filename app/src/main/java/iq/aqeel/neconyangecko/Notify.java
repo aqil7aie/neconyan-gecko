@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.BitmapFactory;
 
 final class Notify {
     static final String CHANNEL_MESSAGES = "messages";
@@ -34,7 +35,8 @@ final class Notify {
     static void show(Context ctx, int id, String title, String body) {
         ensureChannels(ctx);
         Notification n = new Notification.Builder(ctx, CHANNEL_MESSAGES)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setLargeIcon(BitmapFactory.decodeResource(ctx.getResources(), R.drawable.ic_notification_large))
                 .setContentTitle(title == null || title.isEmpty() ? "Neconyan" : title)
                 .setContentText(body == null ? "" : body)
                 .setStyle(new Notification.BigTextStyle().bigText(body == null ? "" : body))
