@@ -85,9 +85,10 @@
             var style = document.createElement("style");
             style.id = "neconyan-gecko-flush-top";
             style.textContent =
-                ":root[data-neconyan-mode]{--sb-topbar-layout-offset:var(--sb-topbar-stack-height)!important}" +
-                "body.neconyan.sb-topbar-compact{--sb-topbar-layout-offset:var(--sb-topbar-primary-height)!important}" +
-                "#top-bar{padding-top:0!important}";
+                ":root[data-neconyan-mode]{--sb-topbar-layout-offset:var(--sb-topbar-stack-height)!important;--sb-shell-measured-top-offset:var(--sb-topbar-stack-height)!important}" +
+                "body.neconyan.sb-topbar-compact{--sb-topbar-layout-offset:var(--sb-topbar-primary-height)!important;--sb-shell-measured-top-offset:var(--sb-topbar-primary-height)!important}" +
+                "body.neconyan{padding-top:0!important;margin-top:0!important}" +
+                "body.neconyan #top-bar{padding-top:0!important;top:0!important;margin-top:0!important}";
             (document.head || document.documentElement).appendChild(style);
         } catch (e) { /* flush-top must never break the page */ }
     }
