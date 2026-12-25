@@ -72,6 +72,28 @@
         } catch (e) { /* zoom must never break the page */ }
     }
 
+    // Flush top edge (v0.2.7): Neconyan's mobile CSS adds
+    // env(safe-area-inset-top) to --sb-topbar-layout-offset and
+    // #top-bar padding-top (neconyan.css), so once Gecko reports
+    // the status-bar inset the whole UI drops and a gap stays at
+    // the top in immersive mode. Lotus Hub pages have no such
+    // padding and stay flush. Zero only the top safe-area term;
+    // bottom/left/right insets are untouched.
+    function injectFlushTop() {
+        try {
+            if (document.getElementById("neconyan-gecko-flush-top")) return;
+            var style = document.createElement("style");
+            style.id = "neconyan-gecko-flush-top";
+            style.textContent =
+                ":root[data-neconyan-mode]{--sb-topbar-layout-offset:var(--sb-topbar-stack-height)!important}" +
+                "body.neconyan.sb-topbar-compact{--sb-topbar-layout-offset:var(--sb-topbar-primary-height)!important}" +
+                "#top-bar{padding-top:0!important}";
+            (document.head || document.documentElement).appendChild(style);
+        } catch (e) { /* flush-top must never break the page */ }
+    }
+    injectFlushTop();
+    document.addEventListener("DOMContentLoaded", injectFlushTop);
+
     var port = null;
     try { port = browser.runtime.connectNative("neconyan_zoom"); }
     catch (e) { return; }
