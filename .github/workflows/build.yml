@@ -24,7 +24,7 @@ jobs:
         run: |
           grep -m1 -A 25 "What went wrong" build.log | while IFS= read -r line; do echo "::error::$line"; done
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release-unsigned.apk NeconyanGecko-v0.2.6-arm64.apk || cp app/build/outputs/apk/release/*.apk NeconyanGecko-v0.2.6-arm64.apk
+        run: cp app/build/outputs/apk/release/app-release-unsigned.apk NeconyanGecko-v0.2.10-arm64.apk || cp app/build/outputs/apk/release/*.apk NeconyanGecko-v0.2.10-arm64.apk
       - name: Sign with fixed key
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
@@ -36,13 +36,13 @@ jobs:
           KEYSTORE="$RUNNER_TEMP/signing.keystore"
           echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$KEYSTORE"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -1)
-          "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out NeconyanGecko-v0.2.6-arm64-signed.apk NeconyanGecko-v0.2.6-arm64.apk
-          mv NeconyanGecko-v0.2.6-arm64-signed.apk NeconyanGecko-v0.2.6-arm64.apk
-          "$APKSIGNER" verify --verbose NeconyanGecko-v0.2.6-arm64.apk
-          ls -lh NeconyanGecko-v0.2.6-arm64.apk
+          "$APKSIGNER" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out NeconyanGecko-v0.2.10-arm64-signed.apk NeconyanGecko-v0.2.10-arm64.apk
+          mv NeconyanGecko-v0.2.10-arm64-signed.apk NeconyanGecko-v0.2.10-arm64.apk
+          "$APKSIGNER" verify --verbose NeconyanGecko-v0.2.10-arm64.apk
+          ls -lh NeconyanGecko-v0.2.10-arm64.apk
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete v0.2.6 --yes --cleanup-tag || true
-          gh release create v0.2.6 NeconyanGecko-v0.2.6-arm64.apk --title "Neconyan Gecko v0.2.6" --notes "يثبّت فوق v0.2.5 بنفس المفتاح ويحفظ البيانات. إصلاح استيراد الملفات داخل التطبيق: ملفات البريست والشخصيات بصيغ مثل JSON وcharx صارت تنضغط بالمنتقي بدل ما تظهر رمادية، بنفس إصلاح لوتس هوب."
+          gh release delete v0.2.10 --yes --cleanup-tag || true
+          gh release create v0.2.10 NeconyanGecko-v0.2.10-arm64.apk --title "Neconyan Gecko v0.2.10" --notes "يثبّت فوق v0.2.9 بنفس المفتاح ويحفظ البيانات. إصلاح كاش الأيقونات: الغطاء الأسود يبقى حتى تكتمل أول رسمة بالأيقونات فلا وميض إعادة رسم عند الفتح، وفحص الكاش الأسبوعي يقيس مجلدات الكاش وحدها لا البروفايل كله فلا يمسح الكاش بلا سبب. يحتاج باتش خادم نيكونيان المرافق حتى يصير السبرايت بلا طلب أصلاً."

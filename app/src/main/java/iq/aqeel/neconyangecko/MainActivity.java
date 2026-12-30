@@ -86,6 +86,7 @@ public class MainActivity extends Activity {
     private NeconyanPrompt prompt;
     private FrameLayout root;
     private LinearLayout errorView;
+    private View firstPaintCover;
     private LinearLayout zoomBar;
     private TextView zoomLabel;
     private Button desktopButton;
@@ -168,6 +169,18 @@ public class MainActivity extends Activity {
         }
         buildErrorView();
         buildZoomBar();
+        // First-paint cover: coverUntilFirstPaint lifts at the
+        // page's first frame, before the icon sprite has parsed,
+        // so icons visibly redraw on every cold open. Hold a
+        // black cover until the first load stops (+ a short
+        // settle), with a hard fallback so it can never stick.
+        firstPaintCover = new View(this);
+        firstPaintCover.setBackgroundColor(Color.BLACK);
+        firstPaintCover.setClickable(false);
+        firstPaintCover.setFocusable(false);
+        root.addView(firstPaintCover, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        handler.postDelayed(this::liftFirstPaintCover, 5000);
         setContentView(root);
         setupImmersiveAndKeyboard();
 
@@ -251,6 +264,7 @@ public class MainActivity extends Activity {
         s.setPermissionDelegate(new PermissionDelegateImpl());
         s.setNavigationDelegate(new NavigationDelegateImpl());
         s.setContentDelegate(new ContentDelegateImpl());
+        s.setProgressDelegate(new ProgressDelegateImpl());
         s.open(runtime);
         registerZoomDelegate(s);
         return s;
@@ -372,12 +386,34 @@ public class MainActivity extends Activity {
         if (System.currentTimeMillis() - last < 7L * 24 * 3600 * 1000) return;
         prefs.edit().putLong("cache_trim_at", System.currentTimeMillis()).apply();
         new Thread(() -> {
-            long size = dirSize(new java.io.File(getFilesDir(), "mozilla"));
+            long size = cacheDirSize(new java.io.File(getFilesDir(), "mozilla"));
             if (size > 160L * 1024 * 1024) {
                 runOnUiThread(() -> runtime.getStorageController().clearData(
                         org.mozilla.geckoview.StorageController.ClearFlags.ALL_CACHES));
             }
         }, "neconyan-cache-trim").start();
+    }
+
+    // Sum only cache directories (cache2/startupCache/cache)
+    // under the Gecko profile. Measuring the whole mozilla
+    // folder counted profile data too and could clear every
+    // cache weekly for no reason, icons included.
+    private long cacheDirSize(java.io.File dir) {
+        long total = 0;
+        java.io.File[] files = dir.listFiles();
+        if (files == null) return 0;
+        for (java.io.File f : files) {
+            if (!f.isDirectory()) continue;
+            String name = f.getName();
+            if (name.equals("cache2") || name.equals("startupCache")
+                    || name.equals("cache")) {
+                total += dirSize(f);
+            } else {
+                total += cacheDirSize(f);
+            }
+            if (total > 200L * 1024 * 1024) return total;
+        }
+        return total;
     }
 
     private long dirSize(java.io.File dir) {
@@ -687,7 +723,7 @@ public class MainActivity extends Activity {
         public GeckoResult<String> onLoadError(GeckoSession s, String uri,
                                                WebRequestError error) {
             if (uri != null && uri.startsWith("http://127.0.0.1:4433")) {
-                runOnUiThread(() -> errorView.setVisibility(View.VISIBLE));
+                runOnUiThread(() -> { liftFirstPaintCover(); errorView.setVisibility(View.VISIBLE); });
             }
             return null;
         }
@@ -702,7 +738,25 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void liftFirstPaintCover() {
+        if (firstPaintCover != null) {
+            firstPaintCover.setVisibility(View.GONE);
+            firstPaintCover = null;
+        }
+    }
+
+    private class ProgressDelegateImpl implements GeckoSession.ProgressDelegate {
+        @Override
+        public void onPageStop(GeckoSession s, boolean success) {
+            // First real paint (icons included) is on screen;
+            // lift the cover after a short settle. Later loads
+            // find the cover already gone.
+            handler.postDelayed(MainActivity.this::liftFirstPaintCover, 400);
+        }
+    }
+
     private class ContentDelegateImpl implements GeckoSession.ContentDelegate {
+
         @Override
         public void onExternalResponse(GeckoSession s, WebResponse response) {
             download(response);
